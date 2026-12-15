@@ -107,6 +107,22 @@ python -m agent.bad_case evaluate --trace agent_trace.jsonl
 - Critic 会读取同板块最多 10 条已确认的 `false_positive` 标题。评测命令按候选快照核对人工标注的去留，输出通过、失败和未覆盖数量。
 - Actions 的对比任务会随报告上传当次的案例文件。可下载其中的报告和 trace，用 `python -m agent.bad_case collect --report <下载的报告路径>` 合并到本地人工标注库。正式比对前需在运行环境配置已有的 LLM 环境变量。
 
+### 分层 gold 集评测
+
+`bad_case` 只采集两侧分歧的条目，样本有偏，算不出精确率和召回率。另有一套按板块分层的抽样与评测：
+
+```bash
+python -m agent.eval sample --trace agent_trace.jsonl --out data/gold_set.jsonl   # 生成待标注集
+python -m agent.eval run    --gold data/gold_set.jsonl --out eval_report.md       # 双侧 P/R/F1
+python -m agent.eval gate   --gold data/gold_set.jsonl --min-rules-f1 0.80 --min-samples 200
+```
+
+- 候选取自 `--compare` 的 trace 快照，按「两侧都选／仅 Agent／仅规则／两侧都没选」四格分层抽样。最后一格提供真负例，缺了它精确率没有分母。
+- `--pipeline` 可按档位消融：`full` / `no-planner` / `no-critic` / `react-only` / `rules`，用于分层归因。
+- 两侧评的是同一批候选，所以显著性用 McNemar 配对检验而非独立样本检验。
+- `gate` 供 CI 使用，指标跌破下限时以非零码退出。阈值只设下界，并强制样本量下限，避免删减小样本刷分。
+- 指标口径、标注标准、已知局限见 [docs/EVAL.md](docs/EVAL.md)。
+
 ### Telegram 人工反馈
 
 - 重要新闻和早报按条目编号显示「该留／不该留」按钮。Agent 日报会另发一条带原文链接的审核列表。
