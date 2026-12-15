@@ -212,6 +212,23 @@ python -m agent.eval gate --gold data/gold_set.jsonl --min-rules-f1 0.80 --min-s
 
 消融：对每个档位重复第 1、2 步，用 `compare_pipelines` 汇总。
 
+### 8.1 在固定快照上重放
+
+上面的流程每跑一次都会抓到新新闻，指标随之漂移，无法与已标注的 gold 集对齐。为此仓库内保存了一份候选快照 `data/gold_candidates.jsonl`（295 条，含标题、正文、时间、链接、来源、标签）。
+
+```bash
+python -m agent.run_agent --all --replay data/gold_candidates.jsonl \
+    --pipeline full --compare --trace-out trace_full.jsonl
+```
+
+重放时命中快照的板块跳过抓取与增量过滤，直接使用给定候选。三条约定：
+
+- `--all` 在重放模式下指**快照内的板块**，不会去抓快照之外的板块
+- 请求了快照里没有的板块会告警并跳过，**不回落到实时抓取**
+- 候选链接集合与 gold 集完全一致
+
+最后一条是可验证的：对重放 trace 的 `rules_selected` 与 gold 集的 `rules_kept` 逐条比对，不一致条数应为 0。当前实测 295 条全部一致。
+
 ## 9. 已知局限
 
 写下来是为了让数字被正确引用，而不是被当成绝对结论。
