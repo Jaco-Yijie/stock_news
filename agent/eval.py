@@ -170,6 +170,39 @@ def load_gold(path: str | Path = GOLD_PATH) -> list[dict[str, Any]]:
     return rows
 
 
+def load_candidates(path: str | Path) -> dict[str, list[dict[str, Any]]]:
+    """读取候选快照，按板块分组，供 Agent 在同一批候选上重放。
+
+    快照的意义在于可复现：重新抓取会得到另一批新闻，指标就没法和
+    已标注的 gold 集对齐。这里把落盘的英文字段还原成抓取链路的
+    中文键，下游无需改动。
+    """
+    path = Path(path)
+    try:
+        handle = path.open(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    with handle:
+        for number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path} 第 {number} 行不是合法 JSON") from exc
+            if not isinstance(row, dict) or not row.get("sector"):
+                raise ValueError(f"{path} 第 {number} 行缺少 sector")
+            grouped[row["sector"]].append({
+                "标题": row.get("title", ""),
+                "新闻内容": row.get("content", ""),
+                "发布时间": row.get("publish_time", ""),
+                "原文链接": row.get("link", ""),
+                "来源媒体": row.get("source", ""),
+            })
+    return dict(grouped)
+
+
 def merge_labels(
     rows: list[dict[str, Any]], labels: dict[str, str]
 ) -> list[dict[str, Any]]:

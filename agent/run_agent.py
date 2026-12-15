@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 
+from agent.eval import load_candidates
 from agent.graph import PIPELINES, run_agent
 from agent.bad_case import BAD_CASES_PATH
 from feedback_store import FEEDBACK_CASES
@@ -33,16 +34,40 @@ def main() -> int:
     parser.add_argument("--compare", action="store_true", help="记录同批候选的规则基线，供对比及评测")
     parser.add_argument("--bad-cases", default=BAD_CASES_PATH, help="Critic 读取的人工标注案例 JSONL")
     parser.add_argument("--feedback-cases", default=FEEDBACK_CASES, help="Telegram 反馈案例 JSONL")
+    parser.add_argument("--replay", default=None, metavar="PATH",
+                        help="在固定候选快照上重放，跳过抓取与增量过滤；"
+                             "评测时用它保证与 gold 集同批")
     parser.add_argument("--pipeline", choices=PIPELINES, default="full",
                         help="消融档位：full 完整链路，no-planner / no-critic / "
                              "react-only 逐层关闭，rules 不调 LLM 只做基线")
     args = parser.parse_args()
 
-    sectors = sorted(SECTORS) if args.all else (args.sectors or sorted(SECTORS)[:3])
+    snapshot = load_candidates(args.replay) if args.replay else None
+
+    if args.sectors:
+        sectors = args.sectors
+    elif snapshot is not None:
+        sectors = sorted(snapshot)
+    else:
+        sectors = sorted(SECTORS) if args.all else sorted(SECTORS)[:3]
+
     invalid = [s for s in sectors if s not in SECTORS]
     if invalid:
         print(f"未知板块：{invalid}，可选见 sectors.SECTORS", file=sys.stderr)
         return 2
+
+    if snapshot is not None:
+        # 重放时绝不能混入实时抓取的板块：两批候选混在一个 run 里，
+        # 评测就再也对不上 gold 集，而且不会有任何报错。
+        missing = [s for s in sectors if s not in snapshot]
+        if missing:
+            print(f"[warn] 以下板块不在快照中，已跳过：{missing}", file=sys.stderr)
+            sectors = [s for s in sectors if s in snapshot]
+        if not sectors:
+            print("快照里没有可用板块，终止。", file=sys.stderr)
+            return 2
+        print(f"[info] 重放 {len(sectors)} 个板块 / "
+              f"{sum(len(v) for v in snapshot.values())} 条候选", file=sys.stderr)
 
     llm, reason = load_llm_verifier_from_env()
     if llm is None:
@@ -54,6 +79,7 @@ def main() -> int:
         sectors, date=args.date, llm=llm, push=args.push and not args.dry_run,
         bad_cases_path=args.bad_cases, feedback_cases_path=args.feedback_cases,
         compare=args.compare, pipeline=args.pipeline,
+        candidates_by_sector=snapshot,
     )
 
     with open(args.trace_out, "a", encoding="utf-8") as fh:

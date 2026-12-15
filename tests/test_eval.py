@@ -460,3 +460,40 @@ def test_render_gate_marks_failure():
     rows = _gold([("S", "a", True, False, "drop")])
     text = ev.render_gate(ev.gate(rows, rules_min_f1=0.8))
     assert "未通过" in text and "失败" in text
+
+
+# ---------- 候选快照读取 ----------
+
+def test_load_candidates_groups_by_sector_and_restores_cn_keys(tmp_path):
+    path = tmp_path / "cand.jsonl"
+    rows = [
+        {"sector": "半导体芯片", "title": "甲", "content": "乙",
+         "link": "http://a/1", "publish_time": "2026-12-15 09:00",
+         "source": "东财", "gold": "keep"},
+        {"sector": "黄金", "title": "丙", "content": "",
+         "link": "http://a/2", "gold": "drop"},
+    ]
+    path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    grouped = ev.load_candidates(path)
+
+    assert set(grouped) == {"半导体芯片", "黄金"}
+    item = grouped["半导体芯片"][0]
+    # Agent 侧仍按中文键读取，回放时必须还原
+    assert item["标题"] == "甲" and item["新闻内容"] == "乙"
+    assert item["原文链接"] == "http://a/1" and item["发布时间"] == "2026-12-15 09:00"
+
+
+def test_load_candidates_missing_file_returns_empty(tmp_path):
+    assert ev.load_candidates(tmp_path / "nope.jsonl") == {}
+
+
+def test_load_candidates_rejects_row_without_sector(tmp_path):
+    path = tmp_path / "cand.jsonl"
+    path.write_text(json.dumps({"title": "无板块"}, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少 sector"):
+        ev.load_candidates(path)

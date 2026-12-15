@@ -260,11 +260,16 @@ def run_agent(
     feedback_cases_path: str | Path | None = None,
     compare: bool = False,
     pipeline: str = PIPELINE_FULL,
+    candidates_by_sector: dict[str, list[dict[str, Any]]] | None = None,
 ) -> AgentReport:
     """先复核分类决策，再排序生成日报；仅对比运行记录用于评测的候选快照。
 
     pipeline 用于逐层消融：full 走完整链路，no-planner / no-critic /
     react-only 依次关掉对应阶段，rules 完全不调 LLM 只做纯基线。
+
+    candidates_by_sector 用于在固定候选快照上重放：命中板块跳过抓取与
+    增量过滤，直接使用给定候选。评测必须在同一批候选上比较，重新抓取
+    会得到另一批新闻，指标无法与已标注的 gold 集对齐。
     """
     if pipeline not in PIPELINES:
         raise ValueError(f"未知的 pipeline「{pipeline}」，可选：{'、'.join(PIPELINES)}")
@@ -283,21 +288,28 @@ def run_agent(
     for sector in sectors:
         result = SectorResult(sector=sector)
 
-        fetched = call_tool("fetch_sector_news", {"sector": sector})
-        if fetched.get("error"):
-            result.error = f"fetch: {fetched['error']}"
-            report.sectors.append(result)
-            if compare:
-                report.trace.append({"sector": sector, "snapshot_error": "抓取失败"})
-            continue
-        items = fetched.get("items", [])
-        result.fetched = len(items)
+        replayed = (candidates_by_sector or {}).get(sector)
+        if replayed is not None:
+            items = list(replayed)
+            result.fetched = len(items)
+            candidates = items
+            fresh: dict[str, Any] = {}   # 重放不做增量过滤，后续快照判断按“无错误”处理
+        else:
+            fetched = call_tool("fetch_sector_news", {"sector": sector})
+            if fetched.get("error"):
+                result.error = f"fetch: {fetched['error']}"
+                report.sectors.append(result)
+                if compare:
+                    report.trace.append({"sector": sector, "snapshot_error": "抓取失败"})
+                continue
+            items = fetched.get("items", [])
+            result.fetched = len(items)
 
-        fresh = call_tool("filter_new_news", {"items": items})
-        if fresh.get("error"):
-            result.error = f"filter_new_news: {fresh['error']}"
-            logger.warning("板块「%s」增量过滤失败，继续使用返回的候选新闻", sector)
-        candidates = fresh.get("items", [])
+            fresh = call_tool("filter_new_news", {"items": items})
+            if fresh.get("error"):
+                result.error = f"filter_new_news: {fresh['error']}"
+                logger.warning("板块「%s」增量过滤失败，继续使用返回的候选新闻", sector)
+            candidates = fresh.get("items", [])
         result.after_dedupe = len(candidates)
         candidates = [
             {**item, "id": f"n{idx}", "title": item.get("标题") or "",
@@ -371,6 +383,7 @@ def run_agent(
             {
                 "sector": sector,
                 "pipeline": pipeline,
+                "replay": replayed is not None,
                 "fetched": result.fetched,
                 "after_dedupe": result.after_dedupe,
                 "kept": len(result.kept),

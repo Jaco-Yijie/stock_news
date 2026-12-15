@@ -342,3 +342,49 @@ def test_no_critic_keeps_everything_executor_selected(mock_tools):
 
     assert len(with_critic.sectors[0].kept) == 1
     assert len(without.sectors[0].kept) == 2
+
+
+# ---------- 候选快照重放 ----------
+
+def test_replay_uses_given_candidates_without_fetching(monkeypatch):
+    """重放时不联网、不做增量过滤，保证评测与 gold 集严格同批。"""
+    calls = []
+
+    def fake_call(name, args):
+        calls.append(name)
+        if name == "analyze_sentiment":
+            return {"analysis": {}, "error": None}
+        if name == "rank_news":
+            return {"count": len(args["items"]), "items": args["items"]}
+        if name == "compose_digest":
+            return {"error": "跳过"}
+        if name == "classify_news":       # --compare 会用规则侧打分，属正常
+            return {"matched": True, "reason": "规则", "error": None}
+        raise AssertionError(f"重放时不应调用 {name}")
+
+    monkeypatch.setattr(graph, "call_tool", fake_call)
+
+    replay = {"半导体芯片": [
+        {"标题": "某公司发布AI芯片", "新闻内容": "算力提升", "原文链接": "http://a/1"},
+        {"标题": "今日天气晴朗", "新闻内容": "无关", "原文链接": "http://a/2"},
+    ]}
+    llm = FakeLLM(['{"action": "final", "kept_ids": ["n0"], "reason": "保留芯片"}'])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="react-only",
+                       compare=True, candidates_by_sector=replay)
+
+    assert "fetch_sector_news" not in calls
+    assert "filter_new_news" not in calls
+    assert report.sectors[0].fetched == 2
+    assert report.sectors[0].after_dedupe == 2
+    assert report.trace[0]["replay"] is True
+    assert [i["title"] for i in report.trace[0]["candidate_items"]] == [
+        "某公司发布AI芯片", "今日天气晴朗"
+    ]
+
+
+def test_replay_falls_back_to_fetch_for_sectors_not_provided(mock_tools):
+    llm = FakeLLM(['{"action": "final", "kept_ids": ["n0"]}'])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="react-only",
+                       candidates_by_sector={"黄金": [{"标题": "金价", "新闻内容": ""}]})
+    assert report.sectors[0].fetched == 2   # 来自 mock_tools 的 fetch
+    assert report.trace[0]["replay"] is False
