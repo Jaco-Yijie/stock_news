@@ -1,0 +1,21 @@
+eval_report.md
+  s_86d0dd66d0065a::t_14c5d948ce7fff 3,9,19,23-25
+data/gold_set.jsonl
+  s_86d0dd66d0065a::t_774115ed98f4de 155-295
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.5",
+  "base_commit_sha": "81d9a9091da62af28b6cd00c8e6492331e2e9b48",
+  "prompts": {},
+  "sessions": {
+    "s_86d0dd66d0065a": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-8eca88ab-dca0-4b13-aa0a-470f53890971",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    }
+  }
+}
