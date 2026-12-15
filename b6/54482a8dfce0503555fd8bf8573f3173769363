@@ -1,0 +1,36 @@
+agent/graph.py
+  s_86d0dd66d0065a::t_e8ff11de4293f2 36-48
+  s_86d0dd66d0065a::t_a5e6ebe1e73443 262,264-272,275
+  s_86d0dd66d0065a::t_3394f5a3773a67 311-316,318-319
+  s_86d0dd66d0065a::t_96d75f5ea721ad 329
+  s_86d0dd66d0065a::t_0284e9a2ea01ab 373
+agent/eval.py
+  s_86d0dd66d0065a::t_b385651c361905 253-262
+  s_86d0dd66d0065a::t_b98549f4cab235 90,97,120-122,129
+  s_86d0dd66d0065a::t_b6c6ac8de3f8cd 305-337
+  s_86d0dd66d0065a::t_0d0863d2008594 110-117
+agent/run_agent.py
+  s_86d0dd66d0065a::t_ed9db862902603 13,36-38,55-56
+tests/test_agent.py
+  s_86d0dd66d0065a::t_ff5d24e348736c 272-281,284,286-291
+  s_86d0dd66d0065a::t_2acc8a12ff5eec 268-271,282-283,285,292-344
+tests/test_eval.py
+  s_86d0dd66d0065a::t_d5fd1e8c098925 334,382-394
+  s_86d0dd66d0065a::t_8fc9042f19d48a 322-333,335-381
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.5",
+  "base_commit_sha": "b654482a8dfce0503555fd8bf8573f3173769363",
+  "prompts": {},
+  "sessions": {
+    "s_86d0dd66d0065a": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-8eca88ab-dca0-4b13-aa0a-470f53890971",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    }
+  }
+}
