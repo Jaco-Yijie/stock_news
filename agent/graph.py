@@ -19,13 +19,19 @@ logger = logging.getLogger(__name__)
 class ChatLLM(Protocol):
     """决策层对 LLM 的最小依赖：纯文本进、纯文本出。"""
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str: ...
+    def complete(
+        self, system_prompt: str, user_prompt: str, temperature: float | None = None
+    ) -> str: ...
 
 
 # 决策循环里允许 Agent 调用的只读工具白名单（写操作不在其中）
 EXECUTOR_ALLOWED_TOOLS = ("classify_news", "search_history")
 
 DEFAULT_MAX_TOOL_CALLS_PER_SECTOR = 12
+
+# Planner / ReAct / Critic 必须确定性采样：同一批候选重复运行要得到同一份
+# 决策，否则对比实验与 bad case 回放无法复现。
+DECISION_TEMPERATURE = 0.0
 
 
 @dataclass
@@ -35,7 +41,9 @@ class DecisionLLM:
 
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         self.calls += 1
-        return self.llm.complete(system_prompt, user_prompt)
+        return self.llm.complete(
+            system_prompt, user_prompt, temperature=DECISION_TEMPERATURE
+        )
 
 
 @dataclass

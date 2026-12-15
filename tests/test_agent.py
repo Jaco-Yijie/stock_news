@@ -15,9 +15,13 @@ class FakeLLM:
     def __init__(self, outputs: list[str | Exception]):
         self.outputs = list(outputs)
         self.calls: list[tuple[str, str]] = []
+        self.temperatures: list[float | None] = []
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str:
+    def complete(
+        self, system_prompt: str, user_prompt: str, temperature: float | None = None
+    ) -> str:
         self.calls.append((system_prompt, user_prompt))
+        self.temperatures.append(temperature)
         if self.outputs:
             output = self.outputs.pop(0)
             if isinstance(output, Exception):
@@ -163,6 +167,33 @@ def test_run_agent_happy_path(mock_tools):
     assert report.trace[0]["plan"]["focus"] == "新一代芯片"
     assert "按需查历史" in llm.calls[1][1]
     assert report.summary()["llm_calls"] == 3 and report.summary()["tool_calls"] == 0
+
+
+def test_decision_loop_runs_at_zero_temperature(mock_tools):
+    """Planner / ReAct / Critic 三次调用都必须 temperature=0。
+
+    决策链路上任何非零采样都会让同一批候选两次运行结果不同，
+    对比实验和 bad case 回放随之失效。
+    """
+    llm = FakeLLM([
+        '{"focus": "新一代芯片", "tool_strategy": "按需查历史"}',
+        '{"action": "final", "kept_ids": ["n0"], "reason": "保留芯片新闻"}',
+        '{"remove_ids": [], "reason": "与板块相关"}',
+    ])
+    run_agent(["半导体芯片"], "2026-11-16", llm)
+
+    assert llm.temperatures == [0.0, 0.0, 0.0]
+
+
+def test_decision_temperature_zero_survives_rule_fallback(mock_tools):
+    """兜底路径下 Planner 仍应使用确定性采样，便于复现问题。"""
+    llm = FakeLLM([
+        '{"focus": "芯片", "tool_strategy": "按需复核"}',
+        RuntimeError("网络故障"),
+    ])
+    run_agent(["半导体芯片"], "2026-11-16", llm)
+
+    assert llm.temperatures == [0.0, 0.0]
 
 
 def test_critic_uses_confirmed_same_sector_cases_and_removes_only_selected_ids(mock_tools, tmp_path):

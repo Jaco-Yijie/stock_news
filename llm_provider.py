@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -17,6 +18,21 @@ RULE_VERSION = "structured-rules-v1"
 DEFAULT_TIMEOUT = 8
 DEFAULT_COMPLETE_TIMEOUT = 90
 DIGEST_MAX_TOKENS = 600
+# 日报是自然语言归纳，保留一点发散度；决策链路必须显式覆盖成 0。
+DEFAULT_COMPLETE_TEMPERATURE = 0.3
+
+# 传输层重试：单次 429 或读超时不应该让整个板块降级到规则兜底。
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_BACKOFF_SECONDS = 0.5
+# 只重试瞬时故障。401/403（鉴权）与 400/404（请求本身错）重试无意义，
+# 只会把一次失败拖成 N 倍延迟。
+RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+RETRYABLE_EXCEPTIONS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
+
 
 PROVIDER_DEFAULTS = {
     "doubao": {
@@ -42,6 +58,8 @@ class LLMProviderConfig:
     complete_timeout: int = DEFAULT_COMPLETE_TIMEOUT
     prompt_version: str = PROMPT_VERSION
     rule_version: str = RULE_VERSION
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    backoff_seconds: float = DEFAULT_BACKOFF_SECONDS
 
 
 class ChatCompletionsLLMVerifier:
@@ -49,6 +67,7 @@ class ChatCompletionsLLMVerifier:
         self,
         config: LLMProviderConfig,
         post: Callable[..., Any] | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.provider = config.provider
         self.model = config.model
@@ -57,8 +76,12 @@ class ChatCompletionsLLMVerifier:
         self.rule_version = config.rule_version
         self.timeout = config.timeout
         self.complete_timeout = config.complete_timeout
+        self.max_attempts = max(1, config.max_attempts)
+        # 负的等待时间会让 time.sleep 抛 ValueError，把真正的网络错误盖掉。
+        self.backoff_seconds = max(0.0, config.backoff_seconds)
         self._api_key = config.api_key
         self._post = post or requests.post
+        self._sleep = sleep or time.sleep
 
     def verify(
         self,
@@ -103,14 +126,27 @@ class ChatCompletionsLLMVerifier:
         )
         return parse_llm_validation(content)
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str:
-        """通用文本生成（用于日报归纳等场景，不强制 JSON 输出）。
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = None,
+    ) -> str:
+        """通用文本生成（用于日报归纳、Agent 决策等场景，不强制 JSON 输出）。
 
         生成整段中文比分类校验慢一个数量级，用 complete_timeout 而不是
         verify 的短超时；同时限制输出长度，避免模型跑长拖垮页面。
+
+        temperature 默认 None 表示沿用日报的发散度（DEFAULT_COMPLETE_TEMPERATURE）。
+        决策链路必须显式传 0.0：Planner/ReAct/Critic 一旦有采样噪声，
+        同一批候选两次运行结果就不同，对比实验与 bad case 回放全部失效。
+        注意 0.0 是 falsy，判定必须用 `is None`。
         """
+        effective = (
+            DEFAULT_COMPLETE_TEMPERATURE if temperature is None else temperature
+        )
         if self.provider == "doubao" and "/responses" in self.endpoint.casefold():
-            payload = {
+            payload: dict[str, Any] = {
                 "model": self.model,
                 "input": [
                     {"role": "system", "content": system_prompt},
@@ -118,6 +154,10 @@ class ChatCompletionsLLMVerifier:
                 ],
                 "max_output_tokens": DIGEST_MAX_TOKENS,
             }
+            # 该分支原先不带 temperature；只在调用方显式指定时才下发，
+            # 避免给未声明的网关参数。
+            if temperature is not None:
+                payload["temperature"] = effective
             return _extract_responses_content(
                 self._post_json(payload, timeout=self.complete_timeout)
             )
@@ -128,7 +168,7 @@ class ChatCompletionsLLMVerifier:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.3,
+            "temperature": effective,
             "max_tokens": DIGEST_MAX_TOKENS,
         }
         data = self._post_json(payload, timeout=self.complete_timeout)
@@ -143,20 +183,47 @@ class ChatCompletionsLLMVerifier:
         payload: dict[str, Any],
         timeout: int | None = None,
     ) -> dict[str, Any]:
-        response = self._post(
-            self.endpoint,
-            headers={
-                "Authorization": f"Bearer {self._api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=self.timeout if timeout is None else timeout,
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise ValueError("LLM provider 返回内容必须是 JSON 对象")
-        return data
+        """发送一次 JSON 请求，对瞬时故障做指数退避重试。
+
+        只重试超时、连接类异常与 429/5xx；鉴权和请求格式错误立刻抛出。
+        """
+        request_timeout = self.timeout if timeout is None else timeout
+        last_attempt = self.max_attempts
+        for attempt in range(1, last_attempt + 1):
+            is_last = attempt >= last_attempt
+            try:
+                response = self._post(
+                    self.endpoint,
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                    timeout=request_timeout,
+                )
+            except RETRYABLE_EXCEPTIONS:
+                if is_last:
+                    raise
+                self._sleep(self._backoff_delay(attempt))
+                continue
+
+            status = getattr(response, "status_code", None)
+            if status in RETRYABLE_STATUS and not is_last:
+                self._sleep(self._backoff_delay(attempt))
+                continue
+
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("LLM provider 返回内容必须是 JSON 对象")
+            return data
+
+        # for 循环在最后一次尝试后必然 return 或 raise，此处不可达。
+        raise RuntimeError("LLM 重试循环异常终止")  # pragma: no cover
+
+    def _backoff_delay(self, attempt: int) -> float:
+        """第 attempt 次失败后的等待时间：backoff * 2^(attempt-1)。"""
+        return self.backoff_seconds * (2 ** (attempt - 1))
 
 
 def load_llm_verifier_from_env() -> tuple[ChatCompletionsLLMVerifier | None, str | None]:
@@ -185,6 +252,8 @@ def load_llm_verifier_from_env() -> tuple[ChatCompletionsLLMVerifier | None, str
 
     timeout = _env_int("LLM_VERIFY_TIMEOUT", DEFAULT_TIMEOUT)
     complete_timeout = _env_int("LLM_COMPLETE_TIMEOUT", DEFAULT_COMPLETE_TIMEOUT)
+    max_attempts = _env_int("LLM_MAX_ATTEMPTS", DEFAULT_MAX_ATTEMPTS)
+    backoff_seconds = _env_float("LLM_RETRY_BACKOFF", DEFAULT_BACKOFF_SECONDS)
     config = LLMProviderConfig(
         provider=provider,
         api_key=api_key,
@@ -192,6 +261,8 @@ def load_llm_verifier_from_env() -> tuple[ChatCompletionsLLMVerifier | None, str
         model=model,
         timeout=timeout,
         complete_timeout=complete_timeout,
+        max_attempts=max_attempts,
+        backoff_seconds=backoff_seconds,
     )
     return ChatCompletionsLLMVerifier(config), None
 
@@ -199,6 +270,14 @@ def load_llm_verifier_from_env() -> tuple[ChatCompletionsLLMVerifier | None, str
 def _env_int(name: str, default: int) -> int:
     try:
         value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
     except ValueError:
         return default
     return value if value > 0 else default
