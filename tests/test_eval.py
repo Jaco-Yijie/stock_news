@@ -392,3 +392,71 @@ def test_rate_zero_still_excludes_bucket():
     rows = ev.sample_gold(_trace(), rates={"both": 0.0, "neither": 0.0,
                                            "agent_only": 1.0, "rules_only": 1.0})
     assert {row["title"] for row in rows} == {"B", "C"}
+
+
+# ---------- CI 门禁 ----------
+
+def test_gate_passes_when_metrics_above_floor():
+    rows = _gold([("S", "a", True, True, "keep"), ("S", "b", False, False, "drop")])
+    report = ev.gate(rows, rules_min_f1=0.9, min_samples=2)
+    assert report["ok"] is True
+    assert {c["status"] for c in report["checks"]} == {"pass"}
+
+
+def test_gate_fails_when_f1_below_floor():
+    rows = _gold([("S", "a", True, False, "drop")])  # 规则全保留，精确率 0
+    report = ev.gate(rows, rules_min_f1=0.8)
+    assert report["ok"] is False
+    assert any(c["status"] == "fail" for c in report["checks"])
+
+
+def test_gate_fails_when_sample_count_too_small():
+    """防止把 gold 集删到十几条来刷高分。"""
+    rows = _gold([("S", "a", True, True, "keep")])
+    report = ev.gate(rows, rules_min_f1=0.5, min_samples=200)
+    assert report["ok"] is False
+    assert [c["status"] for c in report["checks"] if c["check"] == "min_samples"] == ["fail"]
+
+
+def test_gate_skips_side_that_has_not_run():
+    rows = _gold([("S", "a", None, True, "keep")])
+    report = ev.gate(rows, agent_min_f1=0.99)
+    check = [c for c in report["checks"] if c["check"] == "agent_f1"][0]
+    assert check["status"] == "skipped"
+    assert report["ok"] is True
+
+
+def test_gate_ignores_unset_thresholds():
+    rows = _gold([("S", "a", True, True, "keep")])
+    report = ev.gate(rows)
+    assert report["checks"] == []
+    assert report["ok"] is True
+
+
+def test_gate_cli_exit_code(monkeypatch, tmp_path, capsys):
+    good = tmp_path / "good.jsonl"
+    good.write_text(
+        json.dumps({"sector": "S", "title": "a", "link": "", "rules_kept": True,
+                    "agent_kept": True, "gold": "keep"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["eval", "gate", "--gold", str(good),
+                                     "--min-rules-f1", "0.9", "--min-samples", "1"])
+    assert ev.main() == 0
+
+    # 规则把真负例也保留了，F1 掉到 0，必须让流水线变红
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(
+        json.dumps({"sector": "S", "title": "b", "link": "", "rules_kept": True,
+                    "agent_kept": True, "gold": "drop"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["eval", "gate", "--gold", str(bad),
+                                     "--min-rules-f1", "0.9"])
+    assert ev.main() == 1
+
+
+def test_render_gate_marks_failure():
+    rows = _gold([("S", "a", True, False, "drop")])
+    text = ev.render_gate(ev.gate(rows, rules_min_f1=0.8))
+    assert "未通过" in text and "失败" in text

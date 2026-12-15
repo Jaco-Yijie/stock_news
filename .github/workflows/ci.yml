@@ -22,3 +22,12 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+      # gold 集固定、规则层确定性，因此这里的阈值只会在行为被改动时才触发。
+      # 下限留了一点余量（当前 0.818），指标变好不会红，悄悄变差才会红。
+      - name: Evaluation gate
+        run: |
+          python -m agent.eval gate \
+            --gold data/gold_set.jsonl \
+            --min-rules-f1 0.80 \
+            --min-samples 200

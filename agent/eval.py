@@ -335,10 +335,72 @@ def render_ablation(comparisons: dict[str, dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def gate(
+    gold_rows: list[dict[str, Any]],
+    *,
+    rules_min_f1: float | None = None,
+    agent_min_f1: float | None = None,
+    min_samples: int | None = None,
+) -> dict[str, Any]:
+    """把评测结果变成可失败的检查项，用于 CI 门禁。
+
+    阈值只设下界：指标变好不该让流水线变红，悄悄变差才该。
+    样本量下限是必要的防作弊项——否则把 gold 集删到十几条也能刷出高分。
+    """
+    result = evaluate(gold_rows)
+    checks: list[dict[str, Any]] = []
+
+    if min_samples is not None:
+        labeled = result["samples"]["labeled"]
+        checks.append({
+            "check": "min_samples",
+            "actual": labeled,
+            "min": min_samples,
+            "status": "pass" if labeled >= min_samples else "fail",
+        })
+
+    for side, minimum in (("rules", rules_min_f1), ("agent", agent_min_f1)):
+        if minimum is None:
+            continue
+        m = result["sides"][side]
+        if not m.get("available", True):
+            checks.append({
+                "check": f"{side}_f1",
+                "status": "skipped",
+                "detail": "该侧未运行，无法校验",
+            })
+            continue
+        checks.append({
+            "check": f"{side}_f1",
+            "actual": round(m["f1"], 4),
+            "min": minimum,
+            "status": "pass" if m["f1"] >= minimum else "fail",
+        })
+
+    return {
+        "ok": all(check["status"] != "fail" for check in checks),
+        "checks": checks,
+        "result": result,
+    }
+
+
+def render_gate(report: dict[str, Any]) -> str:
+    lines = ["# 评测门禁", "", "| 检查项 | 实测 | 下限 | 结论 |", "|---|---:|---:|---|"]
+    for check in report["checks"]:
+        actual = check.get("actual", "—")
+        minimum = check.get("min", "—")
+        verdict = {"pass": "通过", "fail": "未通过", "skipped": "跳过"}[check["status"]]
+        detail = f"（{check['detail']}）" if check.get("detail") else ""
+        lines.append(f"| {check['check']} | {actual} | {minimum} | {verdict}{detail} |")
+    lines.append("")
+    lines.append("门禁结果：" + ("通过" if report["ok"] else "**失败**"))
+    return "\n".join(lines)
+
+
 def _by_sector(labeled: list[dict[str, Any]]) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in labeled:
-        grouped[row["sector"]].append(row)
+        grouped[row.get("sector") or "未分类"].append(row)
     out: dict[str, Any] = {}
     for sector, rows in sorted(grouped.items()):
         entry: dict[str, Any] = {}
@@ -430,6 +492,12 @@ def main() -> int:
     run.add_argument("--gold", default=str(GOLD_PATH))
     run.add_argument("--out", default="eval_report.md")
 
+    check = sub.add_parser("gate", help="按阈值校验指标，未达标时以非零码退出（CI 用）")
+    check.add_argument("--gold", default=str(GOLD_PATH))
+    check.add_argument("--min-rules-f1", type=float, default=None)
+    check.add_argument("--min-agent-f1", type=float, default=None)
+    check.add_argument("--min-samples", type=int, default=None)
+
     args = parser.parse_args()
     if args.command == "sample":
         trace = load_trace(args.trace)
@@ -450,6 +518,16 @@ def main() -> int:
                           "sectors": len({r["sector"] for r in rows})},
                          ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "gate":
+        report = gate(
+            load_gold(args.gold),
+            rules_min_f1=args.min_rules_f1,
+            agent_min_f1=args.min_agent_f1,
+            min_samples=args.min_samples,
+        )
+        print(render_gate(report))
+        return 0 if report["ok"] else 1
 
     gold = load_gold(args.gold)
     result = evaluate(gold)
