@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from agent.graph import run_agent
+from agent.graph import PIPELINES, run_agent
 from agent.bad_case import BAD_CASES_PATH
 from feedback_store import FEEDBACK_CASES
 from llm_provider import load_llm_verifier_from_env
@@ -33,6 +33,9 @@ def main() -> int:
     parser.add_argument("--compare", action="store_true", help="记录同批候选的规则基线，供对比及评测")
     parser.add_argument("--bad-cases", default=BAD_CASES_PATH, help="Critic 读取的人工标注案例 JSONL")
     parser.add_argument("--feedback-cases", default=FEEDBACK_CASES, help="Telegram 反馈案例 JSONL")
+    parser.add_argument("--pipeline", choices=PIPELINES, default="full",
+                        help="消融档位：full 完整链路，no-planner / no-critic / "
+                             "react-only 逐层关闭，rules 不调 LLM 只做基线")
     args = parser.parse_args()
 
     sectors = sorted(SECTORS) if args.all else (args.sectors or sorted(SECTORS)[:3])
@@ -49,7 +52,8 @@ def main() -> int:
 
     report = run_agent(
         sectors, date=args.date, llm=llm, push=args.push and not args.dry_run,
-        bad_cases_path=args.bad_cases, feedback_cases_path=args.feedback_cases, compare=args.compare,
+        bad_cases_path=args.bad_cases, feedback_cases_path=args.feedback_cases,
+        compare=args.compare, pipeline=args.pipeline,
     )
 
     with open(args.trace_out, "a", encoding="utf-8") as fh:

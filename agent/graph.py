@@ -33,6 +33,19 @@ DEFAULT_MAX_TOOL_CALLS_PER_SECTOR = 12
 # 决策，否则对比实验与 bad case 回放无法复现。
 DECISION_TEMPERATURE = 0.0
 
+# 逐层消融档位，用于测量各阶段的实际贡献而非只看端到端结果。
+PIPELINE_FULL = "full"
+PIPELINE_NO_PLANNER = "no-planner"
+PIPELINE_NO_CRITIC = "no-critic"
+PIPELINE_REACT_ONLY = "react-only"
+PIPELINE_RULES = "rules"
+PIPELINES = (
+    PIPELINE_FULL, PIPELINE_NO_PLANNER, PIPELINE_NO_CRITIC,
+    PIPELINE_REACT_ONLY, PIPELINE_RULES,
+)
+_PLANNER_PIPELINES = (PIPELINE_FULL, PIPELINE_NO_CRITIC)
+_CRITIC_PIPELINES = (PIPELINE_FULL, PIPELINE_NO_PLANNER)
+
 
 @dataclass
 class DecisionLLM:
@@ -246,11 +259,20 @@ def run_agent(
     bad_cases_path: str | Path | None = None,
     feedback_cases_path: str | Path | None = None,
     compare: bool = False,
+    pipeline: str = PIPELINE_FULL,
 ) -> AgentReport:
-    """先复核分类决策，再排序生成日报；仅对比运行记录用于评测的候选快照。"""
+    """先复核分类决策，再排序生成日报；仅对比运行记录用于评测的候选快照。
+
+    pipeline 用于逐层消融：full 走完整链路，no-planner / no-critic /
+    react-only 依次关掉对应阶段，rules 完全不调 LLM 只做纯基线。
+    """
+    if pipeline not in PIPELINES:
+        raise ValueError(f"未知的 pipeline「{pipeline}」，可选：{'、'.join(PIPELINES)}")
+    use_llm = llm is not None and pipeline != PIPELINE_RULES
+
     report = AgentReport(date=date)
     examples: dict[str, list[str]] = {}
-    if llm is not None:
+    if use_llm:
         from agent.bad_case import false_positive_examples
 
         try:
@@ -286,11 +308,15 @@ def run_agent(
         plan = None
         critic_removed: list[str] = []
         critic_reason = ""
-        if candidates and llm is None:
-            _rule_fallback(result, candidates, reason="未配置 LLM")
-        elif candidates and llm is not None:
+        if candidates and not use_llm:
+            _rule_fallback(
+                result, candidates,
+                reason="消融：仅规则" if llm is not None else "未配置 LLM",
+            )
+        elif candidates and use_llm:
             decision_llm = DecisionLLM(llm)
-            plan = _plan_sector(sector, candidates, decision_llm)
+            if pipeline in _PLANNER_PIPELINES:
+                plan = _plan_sector(sector, candidates, decision_llm)
             try:
                 kept_ids, reason, records = decide_sector_news(
                     sector, candidates, decision_llm, max_tool_calls=max_tool_calls_per_sector,
@@ -300,7 +326,7 @@ def run_agent(
                 result.agent_reason = reason
                 kept_set = set(kept_ids)
                 result.kept = [c for c in candidates if c["id"] in kept_set]
-                if result.kept:
+                if result.kept and pipeline in _CRITIC_PIPELINES:
                     critic_removed, critic_reason = _review_selection(
                         sector, result.kept, examples.get(sector, []), decision_llm
                     )
@@ -344,6 +370,7 @@ def run_agent(
         report.trace.append(
             {
                 "sector": sector,
+                "pipeline": pipeline,
                 "fetched": result.fetched,
                 "after_dedupe": result.after_dedupe,
                 "kept": len(result.kept),

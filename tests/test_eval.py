@@ -319,3 +319,76 @@ def test_render_markdown_shows_unavailable_side_instead_of_numbers():
     text = ev.render_markdown(ev.evaluate(rows))
     assert "未运行" in text
     assert "—" in text
+
+
+# ---------- 消融分组 ----------
+
+def test_sample_gold_keeps_same_item_across_pipelines():
+    """同一候选在不同档位的 trace 里都要入样，不能被去重挤掉。"""
+    a = _item("同一条新闻", "http://a/1")
+    trace = {}
+    for pipeline in ("full", "no-critic"):
+        record = _record("2026-12-01", "S", [a], [a], [a])
+        record["pipeline"] = pipeline
+        trace[("2026-12-01", f"S-{pipeline}")] = {**record, "sector": f"S-{pipeline}"}
+    rows = ev.sample_gold(trace, rates={"both": 1.0})
+    assert {r["pipeline"] for r in rows} == {"full", "no-critic"}
+    assert len(rows) == 2
+
+
+def test_sample_gold_defaults_pipeline_to_full_when_absent():
+    rows = ev.sample_gold(_trace())
+    assert rows[0]["pipeline"] == "full"
+
+
+def test_evaluate_filters_by_pipeline():
+    rows = [
+        {"sector": "S", "title": "a", "link": "", "pipeline": "full",
+         "agent_kept": True, "rules_kept": False, "gold": "keep"},
+        {"sector": "S", "title": "b", "link": "", "pipeline": "no-critic",
+         "agent_kept": False, "rules_kept": False, "gold": "keep"},
+    ]
+    assert ev.evaluate(rows, pipeline="full")["sides"]["agent"]["recall"] == 1.0
+    assert ev.evaluate(rows, pipeline="no-critic")["sides"]["agent"]["recall"] == 0.0
+
+
+def test_compare_pipelines_returns_one_entry_per_present_pipeline():
+    rows = [
+        {"sector": "S", "title": "a", "link": "", "pipeline": "full",
+         "agent_kept": True, "rules_kept": True, "gold": "keep"},
+        {"sector": "S", "title": "b", "link": "", "pipeline": "no-critic",
+         "agent_kept": True, "rules_kept": True, "gold": "keep"},
+    ]
+    comparisons = ev.compare_pipelines(rows)
+    assert set(comparisons) == {"full", "no-critic"}
+    assert comparisons["full"]["sides"]["agent"]["f1"] == 1.0
+
+
+def test_render_ablation_shows_delta_against_full():
+    rows = [
+        {"sector": "S", "title": "a", "link": "", "pipeline": "full",
+         "agent_kept": True, "rules_kept": True, "gold": "keep"},
+        {"sector": "S", "title": "b", "link": "", "pipeline": "no-critic",
+         "agent_kept": False, "rules_kept": False, "gold": "keep"},
+    ]
+    text = ev.render_ablation(ev.compare_pipelines(rows))
+    assert "消融对比" in text
+    assert "| full |" in text and "| no-critic |" in text
+    assert "-1.000" in text
+
+
+def test_render_ablation_handles_empty_input():
+    assert "无可对比" in ev.render_ablation({})
+
+
+def test_nonzero_rate_keeps_at_least_one_from_small_bucket():
+    """round(1 * 0.3) == 0 会让小桶一条都抽不到，负例随之消失。"""
+    rows = ev.sample_gold(_trace(), rates={"both": 0.1, "neither": 0.1,
+                                           "agent_only": 0.1, "rules_only": 0.1})
+    assert {row["title"] for row in rows} == {"A", "B", "C", "D"}
+
+
+def test_rate_zero_still_excludes_bucket():
+    rows = ev.sample_gold(_trace(), rates={"both": 0.0, "neither": 0.0,
+                                           "agent_only": 1.0, "rules_only": 1.0})
+    assert {row["title"] for row in rows} == {"B", "C"}

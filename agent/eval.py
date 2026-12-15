@@ -87,13 +87,14 @@ def sample_gold(
     rates = {**DEFAULT_SAMPLE_RATES, **(rates or {})}
     rng = random.Random(seed)
     rows: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
 
     for (date, sector), record in sorted(trace.items()):
         candidates = record.get("candidate_items") or []
         if not candidates or record.get("agent_fallback") or not record.get("llm_calls"):
             # 兜底或未真正走 Agent 的记录没有对比价值，不进入 gold 集。
             continue
+        pipeline = record.get("pipeline") or "full"
         agent_keys = _keys(record.get("agent_selected") or [])
         rules_keys = _keys(record.get("rules_selected") or [])
 
@@ -106,16 +107,26 @@ def sample_gold(
         for cell in CELLS:
             bucket = buckets.get(cell) or []
             rate = max(0.0, min(1.0, rates.get(cell, 0.0)))
-            take = len(bucket) if rate >= 1.0 else int(round(len(bucket) * rate))
+            if not bucket or rate <= 0:
+                take = 0
+            elif rate >= 1.0:
+                take = len(bucket)
+            else:
+                # round(1 * 0.3) == 0 会把小桶整桶抹掉，导致某些板块
+                # 一个负例都没有、精确率算不出来。非零比例至少取一条。
+                take = max(1, int(round(len(bucket) * rate)))
             for item in rng.sample(bucket, min(take, len(bucket))):
                 key = item_key(item)
-                marker = (date, sector, key)
+                # 消融时同一候选会出现在多个档位的 trace 里，
+                # 必须把 pipeline 并入去重键，否则后一次会把前一次挤掉。
+                marker = (pipeline, date, sector, key)
                 if marker in seen:
                     continue
                 seen.add(marker)
                 rows.append({
                     "date": date,
                     "sector": sector,
+                    "pipeline": pipeline,
                     "title": item.get("title", ""),
                     "link": item.get("link", ""),
                     "agent_kept": cell in ("both", "agent_only"),
@@ -239,8 +250,16 @@ def mcnemar(agent_correct: int, rules_correct: int, *, alpha: float = 0.05) -> d
     }
 
 
-def evaluate(gold_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """双侧指标、差值、配对检验，以及按板块的拆解。"""
+def evaluate(
+    gold_rows: list[dict[str, Any]], *, pipeline: str | None = None
+) -> dict[str, Any]:
+    """双侧指标、差值、配对检验，以及按板块的拆解。
+
+    pipeline 给定时只统计该消融档位的行——同一批候选在不同档位下的
+    预测互斥，混在一起算会把重复样本当成独立样本。
+    """
+    if pipeline is not None:
+        gold_rows = [r for r in gold_rows if (r.get("pipeline") or "full") == pipeline]
     labeled = [row for row in gold_rows if row.get("gold") in (GOLD_KEEP, GOLD_DROP)]
     sides = {side: metrics(confusion(labeled, side)) for side in SIDES}
     for side in SIDES:
@@ -281,6 +300,39 @@ def evaluate(gold_rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
     result["by_sector"] = _by_sector(labeled)
     return result
+
+
+def compare_pipelines(gold_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """按消融档位分别评测，观察 Planner / Critic 各自的边际贡献。"""
+    from agent.graph import PIPELINES  # 延迟导入，避免评测模块拖入工具链依赖
+
+    present = {row.get("pipeline") or "full" for row in gold_rows}
+    return {
+        pipeline: evaluate(gold_rows, pipeline=pipeline)
+        for pipeline in PIPELINES
+        if pipeline in present
+    }
+
+
+def render_ablation(comparisons: dict[str, dict[str, Any]]) -> str:
+    """消融表：每档相对完整链路的 F1 变化。"""
+    if not comparisons:
+        return "无可对比的消融档位。\n"
+    lines = ["## 消融对比", "", "| 档位 | Precision | Recall | F1 | ΔF1（相对 full） | 样本 |",
+             "|---|---:|---:|---:|---:|---:|"]
+    base = comparisons.get("full", {}).get("sides", {}).get("agent", {}).get("f1")
+    for pipeline, result in comparisons.items():
+        m = result["sides"]["agent"]
+        if not m.get("available", True):
+            lines.append(f"| {pipeline} | — | — | — | — | 未运行 |")
+            continue
+        delta = f"{m['f1'] - base:+.3f}" if base is not None and pipeline != "full" else "—"
+        lines.append(
+            f"| {pipeline} | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} "
+            f"| {delta} | {m['support']} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _by_sector(labeled: list[dict[str, Any]]) -> dict[str, Any]:

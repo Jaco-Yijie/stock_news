@@ -265,3 +265,80 @@ def test_run_agent_fetch_error_continues(monkeypatch):
     report = run_agent(["半导体芯片"], "2026-11-16", FakeLLM([]))
     assert "网络超时" in (report.sectors[0].error or "")
     assert not report.digests
+
+
+# ---------- 流水线消融 ----------
+
+PLAN_OUT = '{"focus": "新一代芯片", "tool_strategy": "按需"}'
+FINAL_OUT = '{"action": "final", "kept_ids": ["n0"], "reason": "保留"}'
+CRITIC_OUT = '{"remove_ids": [], "reason": "相关"}'
+
+
+@pytest.mark.parametrize("pipeline,outputs,expected_calls,expect_plan,expect_critic", [
+    ("full", [PLAN_OUT, FINAL_OUT, CRITIC_OUT], 3, True, True),
+    ("no-planner", [FINAL_OUT, CRITIC_OUT], 2, False, True),
+    ("no-critic", [PLAN_OUT, FINAL_OUT], 2, True, False),
+    ("react-only", [FINAL_OUT], 1, False, False),
+])
+def test_pipeline_ablation_controls_each_stage(
+    mock_tools, pipeline, outputs, expected_calls, expect_plan, expect_critic
+):
+    """逐层关闭 Planner / Critic，用于测量各层贡献。
+
+    队列必须与档位对齐：关掉 Planner 后它的输出不会被消费，
+    留在队列里会被执行器当成无效动作而触发重试。
+    """
+    llm = FakeLLM(outputs)
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline=pipeline)
+
+    assert len(llm.calls) == expected_calls
+    assert (report.trace[0]["plan"] is not None) is expect_plan
+    assert bool(report.trace[0]["critic_reason"]) is expect_critic
+    assert report.trace[0]["pipeline"] == pipeline
+    assert not report.sectors[0].agent_fallback
+
+
+def test_pipeline_rules_bypasses_llm_entirely(mock_tools):
+    """rules 档完全不调 LLM，作为纯基线。
+    用会抛异常的 FakeLLM，确认一次调用都没发生。"""
+    llm = FakeLLM([RuntimeError("不应被调用")] * 5)
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="rules")
+
+    assert llm.calls == []
+    assert report.sectors[0].agent_fallback
+    assert report.trace[0]["pipeline"] == "rules"
+    assert len(report.sectors[0].kept) == 1
+
+
+def test_pipeline_rejects_unknown_value(mock_tools):
+    with pytest.raises(ValueError, match="未知的 pipeline"):
+        run_agent(["半导体芯片"], "2026-11-16", FakeLLM([]), pipeline="half")
+
+
+def test_pipeline_defaults_to_full(mock_tools):
+    llm = FakeLLM([
+        '{"focus": "芯片", "tool_strategy": "按需"}',
+        '{"action": "final", "kept_ids": ["n0"]}',
+        '{"remove_ids": [], "reason": "相关"}',
+    ])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm)
+    assert report.trace[0]["pipeline"] == "full"
+    assert len(llm.calls) == 3
+
+
+def test_no_critic_keeps_everything_executor_selected(mock_tools):
+    """关掉 Critic 后，执行器保留的条目不再被削减。"""
+    llm = FakeLLM([
+        '{"focus": "芯片", "tool_strategy": "按需"}',
+        '{"action": "final", "kept_ids": ["n0", "n1"]}',
+        '{"remove_ids": ["n1"], "reason": "天气无关"}',
+    ])
+    with_critic = run_agent(["半导体芯片"], "2026-11-16", FakeLLM([
+        '{"focus": "芯片", "tool_strategy": "按需"}',
+        '{"action": "final", "kept_ids": ["n0", "n1"]}',
+        '{"remove_ids": ["n1"], "reason": "天气无关"}',
+    ]))
+    without = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="no-critic")
+
+    assert len(with_critic.sectors[0].kept) == 1
+    assert len(without.sectors[0].kept) == 2
