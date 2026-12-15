@@ -1,0 +1,411 @@
+"""离线评测：分层 gold 集、双侧 Precision/Recall/F1 与 McNemar 配对检验。
+
+与 agent/bad_case.py 的分工：
+- bad_case 只采集"两侧分歧"的条目做主动学习，样本有偏，不能直接算准确率；
+- 本模块额外抽样"两侧一致"的条目，使 gold 集同时含有正例与负例，
+  精确率和召回率的分母才成立。
+
+约定：以 keep 为正类。两侧评的是同一批候选，属配对二元分类，
+因此显著性用 McNemar 检验而非独立样本 t 检验。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Iterable
+
+from agent.bad_case import item_key
+from paths import DATA_DIR
+
+GOLD_KEEP = "keep"
+GOLD_DROP = "drop"
+# unsure 表示"标不出来"，评测时整条排除，不计入任何一侧的分子分母。
+GOLD_UNSURE = "unsure"
+GOLD_LABELS = {GOLD_KEEP, GOLD_DROP, GOLD_UNSURE}
+
+GOLD_PATH = DATA_DIR / "gold_set.jsonl"
+
+# 分层抽样比例。分歧条目信息量最高，全标；一致条目抽样以补足分母。
+DEFAULT_SAMPLE_RATES = {"agent_only": 1.0, "rules_only": 1.0, "both": 0.3, "neither": 0.3}
+
+SIDES = ("agent", "rules")
+CELLS = ("both", "agent_only", "rules_only", "neither")
+
+
+# ---------- trace 读取 ----------
+
+def load_trace(paths: Iterable[str | Path]) -> dict[tuple[str, str], dict[str, Any]]:
+    """读取一个或多个 trace 文件，按 (date, sector) 索引；后写的覆盖先写的。"""
+    trace: dict[tuple[str, str], dict[str, Any]] = {}
+    for path in paths:
+        with Path(path).open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not record.get("date") or not record.get("sector"):
+                    continue
+                trace[(record["date"], record["sector"])] = record
+    return trace
+
+
+def _keys(items: Iterable[dict[str, Any]]) -> set[str]:
+    return {key for key in map(item_key, items) if key}
+
+
+def cell_of(item: dict[str, Any], agent_keys: set[str], rules_keys: set[str]) -> str:
+    """把候选分成 4 格：两侧都选 / 仅 Agent / 仅规则 / 两侧都没选。"""
+    key = item_key(item)
+    in_agent = key in agent_keys
+    in_rules = key in rules_keys
+    if in_agent and in_rules:
+        return "both"
+    if in_agent:
+        return "agent_only"
+    if in_rules:
+        return "rules_only"
+    return "neither"
+
+
+# ---------- gold 集抽样 ----------
+
+def sample_gold(
+    trace: dict[tuple[str, str], dict[str, Any]],
+    *,
+    rates: dict[str, float] | None = None,
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    """按板块分层抽样，产出待标注的 gold 条目（gold 字段留空，等人工填写）。
+
+    同一 (date, sector, key) 只保留一条；两侧都未选的条目同样入样，
+    它们提供真负例，缺了就算不出精确率。
+    """
+    rates = {**DEFAULT_SAMPLE_RATES, **(rates or {})}
+    rng = random.Random(seed)
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for (date, sector), record in sorted(trace.items()):
+        candidates = record.get("candidate_items") or []
+        if not candidates or record.get("agent_fallback") or not record.get("llm_calls"):
+            # 兜底或未真正走 Agent 的记录没有对比价值，不进入 gold 集。
+            continue
+        agent_keys = _keys(record.get("agent_selected") or [])
+        rules_keys = _keys(record.get("rules_selected") or [])
+
+        buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in candidates:
+            if not item_key(item):
+                continue
+            buckets[cell_of(item, agent_keys, rules_keys)].append(item)
+
+        for cell in CELLS:
+            bucket = buckets.get(cell) or []
+            rate = max(0.0, min(1.0, rates.get(cell, 0.0)))
+            take = len(bucket) if rate >= 1.0 else int(round(len(bucket) * rate))
+            for item in rng.sample(bucket, min(take, len(bucket))):
+                key = item_key(item)
+                marker = (date, sector, key)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                rows.append({
+                    "date": date,
+                    "sector": sector,
+                    "title": item.get("title", ""),
+                    "link": item.get("link", ""),
+                    "agent_kept": cell in ("both", "agent_only"),
+                    "rules_kept": cell in ("both", "rules_only"),
+                    "gold": "",
+                    "note": "",
+                })
+    return rows
+
+
+def save_gold(rows: list[dict[str, Any]], path: str | Path = GOLD_PATH) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return path
+
+
+def load_gold(path: str | Path = GOLD_PATH) -> list[dict[str, Any]]:
+    """读取 gold 集；格式错误直接报错，静默跳过会让指标悄悄失真。"""
+    path = Path(path)
+    try:
+        handle = path.open(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    rows: list[dict[str, Any]] = []
+    with handle:
+        for number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path} 第 {number} 行不是合法 JSON") from exc
+            if not isinstance(row, dict) or not item_key(row):
+                raise ValueError(f"{path} 第 {number} 行缺少标题/链接")
+            if row.get("gold") not in GOLD_LABELS | {""}:
+                raise ValueError(f"{path} 第 {number} 行 gold 取值非法：{row.get('gold')!r}")
+            rows.append(row)
+    return rows
+
+
+def merge_labels(
+    rows: list[dict[str, Any]], labels: dict[str, str]
+) -> list[dict[str, Any]]:
+    """按 link 或 title 回填标签；labels 的键与 item_key 一致。"""
+    for row in rows:
+        key = item_key(row)
+        if key in labels:
+            row["gold"] = labels[key]
+    return rows
+
+
+# ---------- 指标 ----------
+
+def confusion(gold_rows: list[dict[str, Any]], side: str) -> dict[str, int]:
+    """按一侧的预测算混淆矩阵；以 keep 为正类。
+
+    预测值为 None 表示该侧尚未运行，整行跳过——把它当成 False 会把
+    "没跑过" 算成 "全部剔除"，指标会被伪造出来。
+    """
+    field = f"{side}_kept"
+    matrix = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+    for row in gold_rows:
+        gold = row.get("gold")
+        if gold not in (GOLD_KEEP, GOLD_DROP):
+            continue
+        predicted = row.get(field)
+        if predicted is None:
+            continue
+        if gold == GOLD_KEEP:
+            matrix["tp" if predicted else "fn"] += 1
+        else:
+            matrix["fp" if predicted else "tn"] += 1
+    return matrix
+
+
+def _ratio(numerator: int, denominator: int) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+def metrics(matrix: dict[str, int]) -> dict[str, float | int]:
+    tp, fp, fn, tn = matrix["tp"], matrix["fp"], matrix["fn"], matrix["tn"]
+    precision = _ratio(tp, tp + fp)
+    recall = _ratio(tp, tp + fn)
+    return {
+        "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+        "support": tp + fp + fn + tn,
+        "positives": tp + fn,
+        "precision": precision,
+        "recall": recall,
+        "f1": _ratio(2 * precision * recall, precision + recall),
+        "accuracy": _ratio(tp + tn, tp + fp + fn + tn),
+    }
+
+
+def mcnemar(agent_correct: int, rules_correct: int, *, alpha: float = 0.05) -> dict[str, Any]:
+    """McNemar 配对检验：同批样本、两侧结果是否显著不同。
+
+    b = 仅 Agent 判对，c = 仅规则判对。小样本用精确二项检验，
+    样本量足够时用带连续性校正的卡方（仅 1 个自由度，p 可直接由 erfc 求得）。
+    """
+    b, c = agent_correct, rules_correct
+    n = b + c
+    if n == 0:
+        return {"b": b, "c": c, "n": 0, "p_value": 1.0, "method": "无分歧", "significant": False}
+    if n <= 25:
+        tail = sum(math.comb(n, i) for i in range(0, min(b, c) + 1)) / (2 ** n)
+        p_value = min(1.0, 2 * tail)
+        method = "exact"
+    else:
+        chi2 = (abs(b - c) - 1) ** 2 / n
+        p_value = math.erfc(math.sqrt(chi2 / 2))
+        method = "chi2-corrected"
+    return {
+        "b": b, "c": c, "n": n,
+        "p_value": p_value,
+        "method": method,
+        "significant": p_value < alpha,
+    }
+
+
+def evaluate(gold_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """双侧指标、差值、配对检验，以及按板块的拆解。"""
+    labeled = [row for row in gold_rows if row.get("gold") in (GOLD_KEEP, GOLD_DROP)]
+    sides = {side: metrics(confusion(labeled, side)) for side in SIDES}
+    for side in SIDES:
+        sides[side]["available"] = sides[side]["support"] > 0
+
+    # McNemar 只在两侧都跑过的行上做配对，否则配对不成立。
+    paired = [
+        row for row in labeled
+        if row.get("agent_kept") is not None and row.get("rules_kept") is not None
+    ]
+    agent_only = sum(
+        1 for row in paired
+        if bool(row["agent_kept"]) == (row["gold"] == GOLD_KEEP)
+        and bool(row["rules_kept"]) != (row["gold"] == GOLD_KEEP)
+    )
+    rules_only = sum(
+        1 for row in paired
+        if bool(row["rules_kept"]) == (row["gold"] == GOLD_KEEP)
+        and bool(row["agent_kept"]) != (row["gold"] == GOLD_KEEP)
+    )
+
+    result = {
+        "samples": {
+            "total_rows": len(gold_rows),
+            "labeled": len(labeled),
+            "unlabeled": sum(1 for r in gold_rows if not r.get("gold")),
+            "unsure": sum(1 for r in gold_rows if r.get("gold") == GOLD_UNSURE),
+            "keep": sum(1 for r in labeled if r["gold"] == GOLD_KEEP),
+            "drop": sum(1 for r in labeled if r["gold"] == GOLD_DROP),
+            "paired": len(paired),
+        },
+        "sides": sides,
+        "delta": {
+            key: sides["agent"][key] - sides["rules"][key]
+            for key in ("precision", "recall", "f1")
+        },
+        "mcnemar": mcnemar(agent_correct=agent_only, rules_correct=rules_only),
+    }
+    result["by_sector"] = _by_sector(labeled)
+    return result
+
+
+def _by_sector(labeled: list[dict[str, Any]]) -> dict[str, Any]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in labeled:
+        grouped[row["sector"]].append(row)
+    out: dict[str, Any] = {}
+    for sector, rows in sorted(grouped.items()):
+        entry: dict[str, Any] = {}
+        for side in SIDES:
+            m = metrics(confusion(rows, side))
+            entry[side] = {k: v for k, v in m.items()
+                           if k in ("support", "precision", "recall", "f1")}
+            entry[side]["available"] = m["support"] > 0
+        out[sector] = entry
+    return out
+
+
+# ---------- 报告 ----------
+
+def render_markdown(result: dict[str, Any]) -> str:
+    if not result["samples"]["labeled"]:
+        return "# Gold 集评测\n\n没有已标注样本，先填写 gold 字段（keep/drop）。\n"
+
+    lines = ["# Gold 集评测", ""]
+    s = result["samples"]
+    lines += [
+        f"- 入样 {s['total_rows']} 条，已标注 {s['labeled']} 条"
+        f"（keep {s['keep']} / drop {s['drop']}），未标注 {s['unlabeled']} 条，"
+        f"标不出 {s['unsure']} 条",
+        f"- 两侧都跑过的配对样本 {s['paired']} 条",
+        "",
+        "| 侧 | Precision | Recall | F1 | 样本 |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for side, label in (("agent", "Agent"), ("rules", "规则基线")):
+        m = result["sides"][side]
+        if not m.get("available", True):
+            lines.append(f"| {label} | — | — | — | 未运行 |")
+            continue
+        lines.append(
+            f"| {label} | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} | {m['support']} |"
+        )
+    d = result["delta"]
+    unavailable = [side for side in SIDES if not result["sides"][side].get("available", True)]
+    if unavailable:
+        lines += [f"| **Δ（Agent − 规则）** | — | — | — | 有一侧未运行 |", ""]
+    else:
+        lines += [
+            f"| **Δ（Agent − 规则）** | {d['precision']:+.3f} | {d['recall']:+.3f} | {d['f1']:+.3f} | |",
+            "",
+        ]
+    m = result["mcnemar"]
+    if not s["paired"]:
+        lines += ["McNemar：无可配对样本，未做检验。", ""]
+    else:
+        lines += [
+            f"McNemar：仅 Agent 判对 {m['b']} 条，仅规则判对 {m['c']} 条，"
+            f"n={m['n']}，p={m['p_value']:.4f}（{m['method']}），"
+            f"{'差异显著' if m['significant'] else '差异不显著'}。",
+            "",
+        ]
+    if result.get("by_sector"):
+        lines += ["## 按板块", "", "| 板块 | 样本 | Agent F1 | 规则 F1 | ΔF1 |", "|---|---:|---:|---:|---:|"]
+        for sector, row in result["by_sector"].items():
+            agent_f1 = row["agent"]["f1"] if row["agent"].get("available", True) else None
+            rules_f1 = row["rules"]["f1"] if row["rules"].get("available", True) else None
+            agent_cell = f"{agent_f1:.3f}" if agent_f1 is not None else "—"
+            rules_cell = f"{rules_f1:.3f}" if rules_f1 is not None else "—"
+            delta_cell = (
+                f"{agent_f1 - rules_f1:+.3f}"
+                if agent_f1 is not None and rules_f1 is not None else "—"
+            )
+            lines.append(
+                f"| {sector} | {row['rules']['support']} | {agent_cell} | {rules_cell} | {delta_cell} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ---------- CLI ----------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Gold 集抽样与双侧评测")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sample = sub.add_parser("sample", help="按板块分层抽样生成待标注 gold 集")
+    sample.add_argument("--trace", nargs="+", default=["agent_trace.jsonl"])
+    sample.add_argument("--out", default=str(GOLD_PATH))
+    sample.add_argument("--seed", type=int, default=0)
+    sample.add_argument("--both-rate", type=float, default=DEFAULT_SAMPLE_RATES["both"])
+    sample.add_argument("--neither-rate", type=float, default=DEFAULT_SAMPLE_RATES["neither"])
+
+    run = sub.add_parser("run", help="对已标注的 gold 集计算双侧指标")
+    run.add_argument("--gold", default=str(GOLD_PATH))
+    run.add_argument("--out", default="eval_report.md")
+
+    args = parser.parse_args()
+    if args.command == "sample":
+        trace = load_trace(args.trace)
+        rows = sample_gold(
+            trace,
+            rates={"both": args.both_rate, "neither": args.neither_rate},
+            seed=args.seed,
+        )
+        path = save_gold(rows, args.out)
+        counts = Counter(
+            "both" if r["agent_kept"] and r["rules_kept"]
+            else "agent_only" if r["agent_kept"]
+            else "rules_only" if r["rules_kept"]
+            else "neither"
+            for r in rows
+        )
+        print(json.dumps({"out": str(path), "rows": len(rows), "cells": counts,
+                          "sectors": len({r["sector"] for r in rows})},
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    gold = load_gold(args.gold)
+    result = evaluate(gold)
+    report = render_markdown(result)
+    Path(args.out).write_text(report, encoding="utf-8")
+    print(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

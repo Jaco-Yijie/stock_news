@@ -1,0 +1,321 @@
+"""agent/eval.py 测试：分层抽样、双侧指标、McNemar 配对检验。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agent import eval as ev
+
+
+def _item(title: str, link: str = "", item_id: str = "") -> dict[str, str]:
+    return {"id": item_id, "title": title, "link": link}
+
+
+def _record(date: str, sector: str, candidates, agent, rules, **extra) -> dict:
+    return {
+        "date": date, "sector": sector,
+        "candidate_items": candidates,
+        "agent_selected": agent,
+        "rules_selected": rules,
+        "llm_calls": 3,
+        **extra,
+    }
+
+
+# ---------- cell_of ----------
+
+@pytest.mark.parametrize("in_agent,in_rules,expected", [
+    (True, True, "both"),
+    (True, False, "agent_only"),
+    (False, True, "rules_only"),
+    (False, False, "neither"),
+])
+def test_cell_of_covers_all_four_cells(in_agent, in_rules, expected):
+    item = _item("某芯片新闻", "http://a/1")
+    agent = {"http://a/1"} if in_agent else set()
+    rules = {"http://a/1"} if in_rules else set()
+    assert ev.cell_of(item, agent, rules) == expected
+
+
+# ---------- sample_gold ----------
+
+def _trace(**kwargs) -> dict:
+    a, b, c, d = (_item(t, f"http://a/{i}") for i, t in enumerate(["A", "B", "C", "D"]))
+    record = _record(
+        "2026-12-01", "半导体芯片", [a, b, c, d],
+        agent=[a, b], rules=[a, c], **kwargs,
+    )
+    return {("2026-12-01", "半导体芯片"): record}
+
+
+def test_sample_gold_includes_consistent_items_as_negatives():
+    """两侧都没选的条目必须入样，否则没有真负例，精确率算不出来。"""
+    rows = ev.sample_gold(_trace(), rates={"both": 1.0, "neither": 1.0})
+    cells = {}
+    for row in rows:
+        cells[row["title"]] = (row["agent_kept"], row["rules_kept"])
+
+    assert cells == {
+        "A": (True, True),      # both
+        "B": (True, False),     # agent_only
+        "C": (False, True),     # rules_only
+        "D": (False, False),    # neither —— 关键：真负例
+    }
+
+
+def test_sample_gold_skips_fallback_and_missing_llm_records():
+    assert ev.sample_gold(_trace(agent_fallback=True)) == []
+    assert ev.sample_gold(_trace(llm_calls=0)) == []
+
+
+def test_sample_gold_skips_records_without_candidates():
+    trace = {("2026-12-01", "半导体芯片"): _record("2026-12-01", "半导体芯片", [], [], [])}
+    assert ev.sample_gold(trace) == []
+
+
+def test_sample_gold_rate_zero_excludes_bucket():
+    rows = ev.sample_gold(_trace(), rates={"both": 0.0, "neither": 0.0,
+                                           "agent_only": 1.0, "rules_only": 1.0})
+    assert {row["title"] for row in rows} == {"B", "C"}
+
+
+def test_sample_gold_is_deterministic_for_same_seed():
+    a, b, c, d, e = (_item(t, f"http://a/{i}") for i, t in enumerate("ABCDE"))
+    trace = {("2026-12-01", "S"): _record("2026-12-01", "S", [a, b, c, d, e], [a], [a])}
+    first = [r["title"] for r in ev.sample_gold(trace, rates={"neither": 0.4}, seed=7)]
+    second = [r["title"] for r in ev.sample_gold(trace, rates={"neither": 0.4}, seed=7)]
+    assert first == second
+
+
+def test_sample_gold_leaves_gold_blank_for_labeling():
+    rows = ev.sample_gold(_trace())
+    assert all(row["gold"] == "" for row in rows)
+    assert all("note" in row for row in rows)
+
+
+def test_sample_gold_dedupes_by_date_sector_and_key():
+    a = _item("重复标题", "http://a/1")
+    trace = {
+        ("2026-12-01", "S"): _record("2026-12-01", "S", [a, a], [a], [a]),
+    }
+    rows = ev.sample_gold(trace)
+    assert len(rows) == 1
+
+
+# ---------- load_gold ----------
+
+def test_load_gold_missing_file_is_empty(tmp_path):
+    assert ev.load_gold(tmp_path / "nope.jsonl") == []
+
+
+def test_load_gold_rejects_bad_json(tmp_path):
+    path = tmp_path / "gold.jsonl"
+    path.write_text("{不是 json\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="不是合法 JSON"):
+        ev.load_gold(path)
+
+
+def test_load_gold_rejects_unknown_label(tmp_path):
+    path = tmp_path / "gold.jsonl"
+    path.write_text(json.dumps({"title": "x", "gold": "maybe"}, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+    with pytest.raises(ValueError, match="gold 取值非法"):
+        ev.load_gold(path)
+
+
+def test_load_gold_rejects_row_without_key(tmp_path):
+    path = tmp_path / "gold.jsonl"
+    path.write_text(json.dumps({"gold": "keep"}, ensure_ascii=False) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少标题/链接"):
+        ev.load_gold(path)
+
+
+def test_merge_labels_fills_by_link_then_title():
+    rows = [{"title": "甲", "link": "http://x"}, {"title": "乙", "link": ""}]
+    ev.merge_labels(rows, {"http://x": "keep", "乙": "drop"})
+    assert [r["gold"] for r in rows] == ["keep", "drop"]
+
+
+# ---------- 指标 ----------
+
+def test_metrics_on_known_matrix():
+    m = ev.metrics({"tp": 8, "fp": 2, "fn": 4, "tn": 6})
+    assert m["precision"] == pytest.approx(8 / 10)
+    assert m["recall"] == pytest.approx(8 / 12)
+    assert m["f1"] == pytest.approx(2 * 0.8 * (8 / 12) / (0.8 + 8 / 12))
+    assert m["support"] == 20
+    assert m["positives"] == 12
+    assert m["accuracy"] == pytest.approx(14 / 20)
+
+
+def test_metrics_with_empty_matrix_returns_zero_not_crash():
+    m = ev.metrics({"tp": 0, "fp": 0, "fn": 0, "tn": 0})
+    assert m["precision"] == 0.0 and m["recall"] == 0.0 and m["f1"] == 0.0
+
+
+def test_metrics_precision_zero_when_no_positive_prediction():
+    m = ev.metrics({"tp": 0, "fp": 0, "fn": 5, "tn": 5})
+    assert m["precision"] == 0.0 and m["recall"] == 0.0
+
+
+def test_confusion_ignores_unlabeled_and_unsure_rows():
+    rows = [
+        {"gold": "keep", "agent_kept": True},
+        {"gold": "", "agent_kept": True},
+        {"gold": "unsure", "agent_kept": True},
+        {"gold": "drop", "agent_kept": False},
+    ]
+    assert ev.confusion(rows, "agent") == {"tp": 1, "fp": 0, "fn": 0, "tn": 1}
+
+
+def test_confusion_uses_rules_side_field():
+    rows = [{"gold": "keep", "agent_kept": True, "rules_kept": False}]
+    assert ev.confusion(rows, "rules") == {"tp": 0, "fp": 0, "fn": 1, "tn": 0}
+
+
+# ---------- McNemar ----------
+
+def test_mcnemar_no_disagreement_is_not_significant():
+    result = ev.mcnemar(0, 0)
+    assert result["p_value"] == 1.0 and result["significant"] is False
+
+
+def test_mcnemar_symmetric_disagreement_is_not_significant():
+    result = ev.mcnemar(5, 5)
+    assert result["method"] == "exact"
+    assert result["p_value"] == pytest.approx(1.0)
+
+
+def test_mcnemar_exact_small_sample():
+    """b=10, c=0：双侧精确二项 p = 2 * (1/2^10)。"""
+    result = ev.mcnemar(10, 0)
+    assert result["method"] == "exact"
+    assert result["p_value"] == pytest.approx(2 / 1024)
+    assert result["significant"] is True
+
+
+def test_mcnemar_uses_chi2_for_large_sample():
+    result = ev.mcnemar(30, 5)
+    assert result["method"] == "chi2-corrected"
+    assert result["n"] == 35
+    assert result["p_value"] < 0.001
+    assert result["significant"] is True
+
+
+def test_mcnemar_large_sample_without_difference():
+    result = ev.mcnemar(20, 20)
+    assert result["method"] == "chi2-corrected"
+    assert result["p_value"] > 0.05
+    assert result["significant"] is False
+
+
+# ---------- evaluate 端到端 ----------
+
+def _gold(rows: list[tuple[str, str, bool, bool, str]]) -> list[dict]:
+    return [
+        {"date": "2026-12-01", "sector": sector, "title": title, "link": "",
+         "agent_kept": agent, "rules_kept": rules, "gold": gold}
+        for sector, title, agent, rules, gold in rows
+    ]
+
+
+def test_evaluate_end_to_end():
+    rows = _gold([
+        ("半导体芯片", "a", True, True, "keep"),     # 两侧都对
+        ("半导体芯片", "b", True, False, "keep"),    # 仅 Agent 对
+        ("半导体芯片", "c", True, False, "keep"),    # 仅 Agent 对
+        ("半导体芯片", "d", True, False, "drop"),    # 仅 Agent 错（规则对）
+        ("半导体芯片", "e", False, False, "drop"),   # 两侧都对
+    ])
+    result = ev.evaluate(rows)
+
+    agent = result["sides"]["agent"]
+    rules = result["sides"]["rules"]
+    assert (agent["tp"], agent["fp"], agent["fn"], agent["tn"]) == (3, 1, 0, 1)
+    assert (rules["tp"], rules["fp"], rules["fn"], rules["tn"]) == (1, 0, 2, 2)
+    assert agent["f1"] > rules["f1"]
+    assert result["delta"]["f1"] == pytest.approx(agent["f1"] - rules["f1"])
+    # 仅 Agent 判对 2 条，仅规则判对 1 条
+    assert result["mcnemar"]["b"] == 2 and result["mcnemar"]["c"] == 1
+
+
+def test_evaluate_counts_unlabeled_and_unsure():
+    rows = _gold([("S", "a", True, True, "keep")])
+    rows += [
+        {"sector": "S", "title": "b", "link": "", "agent_kept": True,
+         "rules_kept": True, "gold": ""},
+        {"sector": "S", "title": "c", "link": "", "agent_kept": True,
+         "rules_kept": True, "gold": "unsure"},
+    ]
+    result = ev.evaluate(rows)
+    assert result["samples"]["labeled"] == 1
+    assert result["samples"]["unlabeled"] == 1
+    assert result["samples"]["unsure"] == 1
+
+
+def test_evaluate_by_sector_splits_correctly():
+    rows = _gold([
+        ("半导体芯片", "a", True, False, "keep"),
+        ("人工智能", "b", True, False, "drop"),
+    ])
+    result = ev.evaluate(rows)
+    assert set(result["by_sector"]) == {"半导体芯片", "人工智能"}
+    assert result["by_sector"]["半导体芯片"]["agent"]["f1"] == 1.0
+    assert result["by_sector"]["人工智能"]["agent"]["f1"] == 0.0
+
+
+def test_evaluate_on_empty_gold_does_not_crash():
+    result = ev.evaluate([])
+    assert result["samples"]["labeled"] == 0
+    assert result["sides"]["agent"]["f1"] == 0.0
+    assert "没有已标注样本" in ev.render_markdown(result)
+
+
+# ---------- 报告 ----------
+
+def test_render_markdown_contains_both_sides_and_delta():
+    rows = _gold([
+        ("半导体芯片", "a", True, False, "keep"),
+        ("半导体芯片", "b", False, True, "drop"),
+    ])
+    text = ev.render_markdown(ev.evaluate(rows))
+    assert "Agent" in text and "规则基线" in text
+    assert "McNemar" in text
+    assert "Δ（Agent − 规则）" in text
+
+
+# ---------- 某一侧未运行时的处理 ----------
+
+def test_confusion_skips_none_predictions():
+    """None 表示该侧没跑过，不能被当成 False（全部剔除）。"""
+    rows = [
+        {"gold": "keep", "agent_kept": None},
+        {"gold": "drop", "agent_kept": None},
+    ]
+    assert ev.confusion(rows, "agent") == {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+
+
+def test_evaluate_marks_side_unavailable_rather_than_zero_f1():
+    rows = _gold([("S", "a", None, True, "keep")])
+    result = ev.evaluate(rows)
+    assert result["sides"]["agent"]["available"] is False
+    assert result["sides"]["rules"]["available"] is True
+    assert result["sides"]["rules"]["f1"] == 1.0
+
+
+def test_mcnemar_only_uses_rows_where_both_sides_ran():
+    rows = _gold([
+        ("S", "a", None, False, "keep"),   # Agent 未跑，不能计入配对
+        ("S", "b", True, False, "keep"),
+    ])
+    result = ev.evaluate(rows)
+    assert result["samples"]["paired"] == 1
+    assert result["mcnemar"]["b"] == 1 and result["mcnemar"]["c"] == 0
+
+
+def test_render_markdown_shows_unavailable_side_instead_of_numbers():
+    rows = _gold([("S", "a", None, True, "keep")])
+    text = ev.render_markdown(ev.evaluate(rows))
+    assert "未运行" in text
+    assert "—" in text
