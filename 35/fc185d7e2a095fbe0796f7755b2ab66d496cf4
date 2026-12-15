@@ -1,0 +1,30 @@
+tests/test_llm_provider.py
+  s_86d0dd66d0065a::t_d229a0e32cc57d 217-238
+  s_86d0dd66d0065a::t_3665ca344867c7 1-216,239-242,247-301
+  s_86d0dd66d0065a::t_579ad3b72f8f35 243-246
+tests/test_agent.py
+  s_86d0dd66d0065a::t_2fb988f17b1e36 18,20-22,24
+  s_86d0dd66d0065a::t_f8dec5af0bac46 172-198
+llm_provider.py
+  s_86d0dd66d0065a::t_fefc29fca98fbc 5,21-35,61-62,70,79,84,129-135,139-143,145-147,149,157-160,171,186-226,255-256,264-265,278-280
+  s_86d0dd66d0065a::t_94f856b973df85 80-81
+  s_86d0dd66d0065a::t_b7b60209dfd34f 281-285
+agent/graph.py
+  s_86d0dd66d0065a::t_fefc29fca98fbc 22-24,32-35,44-46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.5",
+  "base_commit_sha": "35fc185d7e2a095fbe0796f7755b2ab66d496cf4",
+  "prompts": {},
+  "sessions": {
+    "s_86d0dd66d0065a": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-8eca88ab-dca0-4b13-aa0a-470f53890971",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    }
+  }
+}
