@@ -497,3 +497,89 @@ def test_load_candidates_rejects_row_without_sector(tmp_path):
                     encoding="utf-8")
     with pytest.raises(ValueError, match="缺少 sector"):
         ev.load_candidates(path)
+
+
+# ---------- 预测回填 ----------
+
+def _trace_record(sector, candidates, selected, pipeline="full", date="2026-12-01"):
+    return {"date": date, "sector": sector, "pipeline": pipeline,
+            "candidate_items": [{"link": l} for l in candidates],
+            "agent_selected": [{"link": l} for l in selected]}
+
+
+def test_apply_trace_fills_predictions_from_selected_links():
+    rows = [
+        {"date": "2026-12-15", "sector": "S", "title": "a", "link": "http://a/1",
+         "agent_kept": None, "rules_kept": True, "gold": "keep"},
+        {"date": "2026-12-15", "sector": "S", "title": "b", "link": "http://a/2",
+         "agent_kept": None, "rules_kept": True, "gold": "drop"},
+    ]
+    trace = {("2026-12-01", "S"): _trace_record("S", ["http://a/1", "http://a/2"], ["http://a/1"])}
+
+    result = ev.apply_trace(rows, trace)
+
+    assert result["filled"] == 2 and result["missing"] == 0
+    assert [r["agent_kept"] for r in result["rows"]] == [True, False]
+    assert {r["pipeline"] for r in result["rows"]} == {"full"}
+
+
+def test_apply_trace_ignores_date_difference():
+    """trace 的日期是运行日期，gold 的是采集日期，重放历史快照时必然不同。"""
+    rows = [{"date": "2026-12-15", "sector": "S", "title": "a", "link": "http://a/1",
+             "agent_kept": None, "rules_kept": True, "gold": "keep"}]
+    trace = {("2026-12-16", "S"): _trace_record("S", ["http://a/1"], ["http://a/1"])}
+    assert ev.apply_trace(rows, trace)["filled"] == 1
+
+
+def test_apply_trace_leaves_unseen_rows_untouched():
+    """没跑过的行必须保持 None，不能被当成“全部剔除”。"""
+    rows = [{"date": "2026-12-15", "sector": "未覆盖", "title": "a",
+             "link": "http://a/9", "agent_kept": None, "rules_kept": True, "gold": "keep"}]
+    result = ev.apply_trace(rows, {("2026-12-01", "S"): _trace_record("S", ["http://a/9"], [])})
+
+    assert result["missing"] == 1
+    assert result["rows"][0]["agent_kept"] is None
+    assert ev.evaluate(result["rows"])["sides"]["agent"]["available"] is False
+
+
+def test_apply_trace_ignores_other_pipelines():
+    rows = [{"date": "2026-12-15", "sector": "S", "title": "a",
+             "link": "http://a/1", "agent_kept": None, "rules_kept": True, "gold": "keep"}]
+    trace = {("2026-12-01", "S"): _trace_record("S", ["http://a/1"], ["http://a/1"],
+                                                pipeline="no-critic")}
+
+    assert ev.apply_trace(rows, trace)["missing"] == 1
+    assert ev.apply_trace(rows, trace, pipeline="no-critic")["filled"] == 1
+
+
+def test_apply_trace_does_not_mutate_input():
+    rows = [{"date": "2026-12-15", "sector": "S", "title": "a",
+             "link": "http://a/1", "agent_kept": None, "rules_kept": True, "gold": "keep"}]
+    trace = {("2026-12-01", "S"): _trace_record("S", ["http://a/1"], ["http://a/1"])}
+    ev.apply_trace(rows, trace)
+    assert rows[0]["agent_kept"] is None
+
+
+def test_prediction_index_excludes_items_absent_from_candidates():
+    """不在候选里的链接不应进索引，否则会被当成 False。"""
+    trace = {("2026-12-01", "S"): _trace_record("S", ["http://a/1"], ["http://a/1"])}
+    index = ev.prediction_index(trace)
+    assert index == {("S", "http://a/1"): True}
+
+
+def test_run_writes_ablation_when_multiple_pipelines_present(monkeypatch, tmp_path):
+    rows = []
+    for pipeline, kept in (("full", True), ("rules", False)):
+        rows.append({"date": "2026-12-15", "sector": "S", "title": "a", "link": "http://a/1",
+                     "rules_kept": False, "agent_kept": kept, "gold": "keep",
+                     "pipeline": pipeline})
+    gold = tmp_path / "gold.jsonl"
+    gold.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                    encoding="utf-8")
+    out = tmp_path / "report.md"
+    monkeypatch.setattr("sys.argv", ["eval", "run", "--gold", str(gold), "--out", str(out)])
+
+    assert ev.main() == 0
+    text = out.read_text(encoding="utf-8")
+    assert "消融对比" in text
+    assert "| full |" in text and "| rules |" in text

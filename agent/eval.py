@@ -368,6 +368,64 @@ def render_ablation(comparisons: dict[str, dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def prediction_index(
+    trace: dict[tuple[str, str], dict[str, Any]], *, pipeline: str | None = None
+) -> dict[tuple[str, str], bool]:
+    """把 trace 展开成 (板块, 候选键) → 是否保留 的索引。
+
+    不按 (date, sector) 索引：trace 里的 date 是**运行日期**，gold 集里的
+    date 是**新闻采集日期**。重放历史快照时二者必然不同（今天重放昨天抓的
+    候选），用日期做键会把全部样本判为缺失，指标直接空掉。
+
+    「没被选中」和「不在候选里」必须区分开：前者是 False，后者根本不该出现在
+    索引中——混为一谈会让没跑过的样本被当成“全部剔除”，凭空造出 F1 = 0。
+    因此这里遍历 candidate_items 建立全集，而不是只遍历 agent_selected。
+    """
+    index: dict[tuple[str, str], bool] = {}
+    for record in trace.values():
+        record_pipeline = record.get("pipeline") or "full"
+        if pipeline is not None and record_pipeline != pipeline:
+            continue
+        sector = record.get("sector") or ""
+        selected = _keys(record.get("agent_selected") or [])
+        for item in record.get("candidate_items") or []:
+            key = item_key(item)
+            if key:
+                index[(sector, key)] = key in selected
+    return index
+
+
+def apply_trace(
+    gold_rows: list[dict[str, Any]],
+    trace: dict[tuple[str, str], dict[str, Any]],
+    *,
+    pipeline: str = "full",
+) -> dict[str, Any]:
+    """把某一档位的 Agent 预测回填到 gold 行。
+
+    只覆盖 trace 里确实出现过的候选；其余保持原值，因为预测为 None 表示
+    「该侧没跑过」，把它当 False 会凭空造出 F1 = 0。
+
+    返回填了几行、缺几行，缺的行如实报出来而不是静默跳过——gold 集与 trace
+    对不上时，指标会少算样本却看不出来。
+    """
+    index = prediction_index(trace, pipeline=pipeline)
+    filled = missing = 0
+    rows: list[dict[str, Any]] = []
+    for row in gold_rows:
+        updated = dict(row)
+        key = (row.get("sector") or "", item_key(row))
+        if key not in index:
+            missing += 1
+            rows.append(updated)
+            continue
+        updated["agent_kept"] = index[key]
+        updated["pipeline"] = pipeline
+        filled += 1
+        rows.append(updated)
+    return {"rows": rows, "filled": filled, "missing": missing}
+
+
 def gate(
     gold_rows: list[dict[str, Any]],
     *,
@@ -525,6 +583,12 @@ def main() -> int:
     run.add_argument("--gold", default=str(GOLD_PATH))
     run.add_argument("--out", default="eval_report.md")
 
+    backfill = sub.add_parser("backfill", help="把某档位的 Agent 预测回填到 gold 集")
+    backfill.add_argument("--gold", default=str(GOLD_PATH))
+    backfill.add_argument("--trace", nargs="+", required=True)
+    backfill.add_argument("--pipeline", default="full")
+    backfill.add_argument("--out", default=None, help="默认覆盖 --gold")
+
     check = sub.add_parser("gate", help="按阈值校验指标，未达标时以非零码退出（CI 用）")
     check.add_argument("--gold", default=str(GOLD_PATH))
     check.add_argument("--min-rules-f1", type=float, default=None)
@@ -552,6 +616,16 @@ def main() -> int:
                          ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "backfill":
+        result = apply_trace(
+            load_gold(args.gold), load_trace(args.trace), pipeline=args.pipeline
+        )
+        path = save_gold(result["rows"], args.out or args.gold)
+        print(json.dumps({"out": str(path), "pipeline": args.pipeline,
+                          "filled": result["filled"], "missing": result["missing"]},
+                         ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "gate":
         report = gate(
             load_gold(args.gold),
@@ -563,8 +637,12 @@ def main() -> int:
         return 0 if report["ok"] else 1
 
     gold = load_gold(args.gold)
-    result = evaluate(gold)
+    pipelines = {row.get("pipeline") or "full" for row in gold}
+    # 含多档位时主表取 full，并附上消融对比
+    result = evaluate(gold, pipeline="full" if "full" in pipelines else None)
     report = render_markdown(result)
+    if len(pipelines) > 1:
+        report += "\n" + render_ablation(compare_pipelines(gold))
     Path(args.out).write_text(report, encoding="utf-8")
     print(report)
     return 0

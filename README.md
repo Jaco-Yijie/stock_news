@@ -230,7 +230,7 @@ python -m agent.eval gate --gold data/gold_set.jsonl --min-rules-f1 0.80 --min-s
 - **配对检验**：两侧评的是同一批候选，所以用 McNemar 而非独立样本检验。
 - **固定候选快照**：评测必须在同一批候选上比较。重新抓取会得到另一批新闻，指标无法与已标注的 gold 集对齐。
 
-当前 gold 集覆盖 8 个板块 295 条（keep 204 / drop 91），规则基线 F1 = 0.818。
+当前 gold 集覆盖 8 个板块 295 条（keep 204 / drop 91）。Agent（full）F1 = 0.808、Precision 0.953、Recall 0.701；规则基线 F1 = 0.818、Precision 0.692、Recall 1.000；McNemar p = 0.068，差异不显著。
 
 指标口径、标注标准、显著性检验细节、已知局限见 **[docs/EVAL.md](docs/EVAL.md)**。
 
@@ -416,5 +416,6 @@ Streamlit Community Cloud 要点：
 - 增量刷新依赖 `publish_time`，上游时间字段缺失或异常时可能重复抓取
 - 规则层的板块判断本质是关键词匹配，对行情类板块（黄金、半导体）过滤效果差，实测见 [docs/EVAL.md](docs/EVAL.md)
 - gold 集标注依据标题与摘要，未通读全文；且未做人工双标一致性检验
-- Agent 侧在 gold 集上的完整对照尚未跑通，需配置 LLM 凭据
+- Agent 精确率显著高于规则（0.953 vs 0.692），但召回明显偏低（0.701 vs 1.000），F1 基本持平且未通过显著性检验；创新药板块存在过度过滤
+- 三个 LLM 档位（full / no-planner / no-critic / react-only）F1 差异在噪声范围内，Planner 与 Critic 目前未体现可测量的贡献
 - 本项目仅用于信息监控，不构成投资建议
