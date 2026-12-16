@@ -1,0 +1,36 @@
+docs/EVAL.md
+  s_86d0dd66d0065a::t_476e0fa648539d 286,291
+  s_86d0dd66d0065a::t_d98ee1399794f7 156-157,159-171,173-175,177-181,190-203,205-223,225-233,235-237,239
+agent/eval.py
+  s_86d0dd66d0065a::t_3124d8f81cdfca 398-405,408,411,413-416,419-421,423-428
+  s_86d0dd66d0065a::t_4e59932c76e4f5 640-642,644-645
+  s_86d0dd66d0065a::t_b2aa7fc53db3d8 586-591,619-625
+  s_86d0dd66d0065a::t_9c0d6fdcb62070 371-397,406-407,409-410,412,417-418,422
+  s_86d0dd66d0065a::t_39ef39714ada88 626-628
+data/gold_eval.jsonl
+  s_86d0dd66d0065a::t_b3e442357fda86 1-1475
+README.md
+  s_86d0dd66d0065a::t_476e0fa648539d 233,419-420
+eval_report.md
+  s_86d0dd66d0065a::t_4e59932c76e4f5 4,8,10,12,18-35
+tests/test_eval.py
+  s_86d0dd66d0065a::t_3124d8f81cdfca 500-503,505,507-511,513,515-516,518-525,534-535,537,539-545,547,550-555,557,560
+  s_86d0dd66d0065a::t_9c0d6fdcb62070 504,506,512,514,517,526-533,536,538,546,548-549,556,558-559,561-567
+  s_86d0dd66d0065a::t_4e59932c76e4f5 568-585
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.5",
+  "base_commit_sha": "98d49d415beb6490eee9f7e9b2eac515b64fc7a9",
+  "prompts": {},
+  "sessions": {
+    "s_86d0dd66d0065a": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-8eca88ab-dca0-4b13-aa0a-470f53890971",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    }
+  }
+}
