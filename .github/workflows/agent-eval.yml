@@ -1,0 +1,56 @@
+name: Agent replay evaluation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'agent/**'
+      - 'tools/**'
+      - '*.py'
+      - 'data/gold_*.jsonl'
+      - '.github/workflows/agent-eval.yml'
+      - 'requirements.txt'
+      - 'constraints.txt'
+  workflow_dispatch:
+  schedule:
+    - cron: '40 1 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLM_VERIFY_PROVIDER: ${{ secrets.LLM_VERIFY_PROVIDER }}
+      DOUBAO_API_KEY: ${{ secrets.DOUBAO_API_KEY }}
+      DOUBAO_ENDPOINT: ${{ secrets.DOUBAO_ENDPOINT }}
+      DOUBAO_MODEL: ${{ secrets.DOUBAO_MODEL }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      DEEPSEEK_ENDPOINT: ${{ secrets.DEEPSEEK_ENDPOINT }}
+      DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Replay Agent without generating or sending a digest
+        run: |
+          python -m agent.run_agent --replay data/gold_candidates.jsonl --pipeline full \
+            --compare --decisions-only --date 2026-12-15 --trace-out "$RUNNER_TEMP/agent.jsonl"
+      - name: Gate rules and Agent on fresh predictions
+        run: |
+          python -m agent.eval gate --gold data/gold_set.jsonl \
+            --trace "$RUNNER_TEMP/agent.jsonl" --pipeline full \
+            --min-rules-f1 0.80 --min-agent-f1 0.90 --min-samples 295
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: agent-eval-trace
+          path: ${{ runner.temp }}/agent.jsonl
+          if-no-files-found: ignore
+          retention-days: 14

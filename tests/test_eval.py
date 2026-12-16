@@ -583,3 +583,26 @@ def test_run_writes_ablation_when_multiple_pipelines_present(monkeypatch, tmp_pa
     text = out.read_text(encoding="utf-8")
     assert "消融对比" in text
     assert "| full |" in text and "| rules |" in text
+
+
+@pytest.mark.parametrize("invalid", ["fallback", "no_calls", "missing", "no_rules", "wrong_pipeline", "not_replay"])
+def test_replay_gate_rejects_invalid_runs_even_with_frozen_predictions(invalid):
+    url = "http://a/1"
+    gold = [{"sector": "S", "link": url, "gold": "keep", "agent_kept": True, "rules_kept": True}]
+    record = {**_trace_record("S", [url], [url]), "replay": True, "llm_calls": 1}
+    overrides = {"fallback": {"agent_fallback": True}, "no_calls": {"llm_calls": 0},
+                 "missing": {"candidate_items": []}, "no_rules": {"rules_selected": None},
+                 "wrong_pipeline": {"pipeline": "rules"}, "not_replay": {"replay": False}}
+    with pytest.raises(ValueError, match="重放覆盖不足"):
+        ev.gate_replay_rows(gold, {("2026-12-01", "S"): record | overrides[invalid]},
+                            pipeline="full", require_agent=True)
+
+
+def test_replay_gate_scores_fresh_predictions_not_frozen_ones():
+    url = "http://a/1"
+    gold = [{"sector": "S", "link": url, "gold": "keep", "agent_kept": True, "rules_kept": True}]
+    record = {**_trace_record("S", [url], []), "replay": True, "llm_calls": 1,
+              "rules_selected": []}
+    rows = ev.gate_replay_rows(gold, {("2026-12-01", "S"): record}, pipeline="full", require_agent=True)
+    assert not ev.gate(rows, agent_min_f1=0.78)["ok"]
+    assert not rows[0]["rules_kept"] and gold[0]["agent_kept"]

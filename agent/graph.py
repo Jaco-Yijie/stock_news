@@ -10,7 +10,10 @@ from html import escape
 from pathlib import Path
 from typing import Any, Protocol
 
+import pandas as pd
+
 from agent import prompts
+from fetcher import deduplicate_news
 from tools import call_tool, tool_specs
 
 logger = logging.getLogger(__name__)
@@ -26,6 +29,19 @@ class ChatLLM(Protocol):
 
 # 决策循环里允许 Agent 调用的只读工具白名单（写操作不在其中）
 EXECUTOR_ALLOWED_TOOLS = ("classify_news", "search_history")
+
+# 允许的剔除类别，闭集。
+#
+# 这一层存在的理由：gold 集上创新药板块精确率 1.000、召回率 0.414，执行器把
+# "不是核心进展""只是产业园配套"当成剔除理由——它做的是重要性判定，而系统的
+# 定位是相关性过滤器。理由收成闭集后，"不够重要"在协议里无法表达，越权剔除
+# 会被 guard_over_filtering 自动救回，而不是靠 prompt 恳求模型手下留情。
+DROP_REASONS = {
+    "off_topic": "与板块完全无关",
+    "pure_quote": "纯指数或个股行情播报，没有具体主体或事件",
+    "advertisement": "广告、开户、活动报名、产品促销",
+    "tangential": "仅“经营范围含某业务”式挂靠，没有实质业务动作",
+}
 
 DEFAULT_MAX_TOOL_CALLS_PER_SECTOR = 12
 
@@ -68,6 +84,23 @@ class ToolCallRecord:
 
 
 @dataclass
+class SectorDecision:
+    """一次板块决策的结果。
+
+    rescued / drop_manifest / guard_mode 是校准护栏的取证字段：哪几条被救回、
+    每条剔除用的什么理由、模型有没有按新协议给出清单。缺了它们就没法回答
+    "这次召回是本来就该高，还是护栏拉的"。
+    """
+
+    kept_ids: list[str] = field(default_factory=list)
+    reason: str = ""
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    rescued: list[str] = field(default_factory=list)
+    drop_manifest: dict[str, str] = field(default_factory=dict)
+    guard_mode: str = "manifest"   # manifest = 按剔除清单校验；legacy = 旧协议，照 kept_ids 执行
+
+
+@dataclass
 class SectorResult:
     sector: str
     fetched: int = 0
@@ -79,6 +112,9 @@ class SectorResult:
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     llm_calls: int = 0
     error: str | None = None
+    rescued_ids: list[str] = field(default_factory=list)
+    drop_manifest: dict[str, str] = field(default_factory=dict)
+    guard_mode: str = "manifest"
 
 
 @dataclass
@@ -131,20 +167,26 @@ def _parse_agent_action(text: str) -> dict[str, Any] | None:
 def _plan_sector(
     sector: str, candidates: list[dict[str, Any]], llm: ChatLLM
 ) -> dict[str, str] | None:
-    payload = {"sector": sector, "titles": [item["title"] for item in candidates[:5]]}
+    payload = {"sector": sector, "titles": [item["title"] for item in candidates]}
     try:
         plan = _parse_model_object(
             llm.complete(prompts.PLANNER_SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False))
         )
-        if plan is None or not all(
-            isinstance(plan.get(key), str) and plan[key].strip()
-            for key in ("focus", "tool_strategy")
-        ):
+        if plan is None:
             raise ValueError("无效的计划")
+        focus = plan.get("focus")
+        strategy = plan.get("tool_strategy")
+        if isinstance(focus, str):  # 兼容旧版 Planner
+            focus = [focus]
+        if (not isinstance(focus, list) or not 1 <= len(focus) <= 3
+                or not all(isinstance(theme, str) and theme.strip() for theme in focus)
+                or not isinstance(strategy, str) or not strategy.strip()):
+            raise ValueError("无效的计划")
+        return {"focus": "；".join(theme.strip()[:160] for theme in focus),
+                "tool_strategy": strategy.strip()[:500]}
     except Exception as exc:
         logger.warning("板块「%s」Planner 已跳过（%s）", sector, type(exc).__name__)
         return None
-    return {key: plan[key].strip()[:500] for key in ("focus", "tool_strategy")}
 
 
 def _review_selection(
@@ -180,6 +222,56 @@ def _tool_docs() -> str:
     return "\n".join(lines)
 
 
+def _drop_manifest(entries: Any) -> dict[str, str]:
+    """把模型的 dropped 清单解析成 id -> why，非法条目直接丢弃。"""
+    manifest: dict[str, str] = {}
+    if not isinstance(entries, list):
+        return manifest
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        item_id, why = entry.get("id"), entry.get("why")
+        if isinstance(item_id, str) and isinstance(why, str):
+            manifest[item_id.strip()] = why.strip()
+    return manifest
+
+
+def guard_over_filtering(
+    candidates: list[dict[str, Any]],
+    kept_ids: list[str],
+    dropped: Any,
+) -> tuple[list[str], list[str], dict[str, str], str]:
+    """校验剔除清单：没有合法理由的剔除一律救回。
+
+    返回 (最终保留, 被救回, 生效的剔除清单, 模式)。
+
+    dropped 缺失或整体无法解析时返回 legacy 模式，照 kept_ids 原样执行：
+    否则一次 schema 失误就会把整批候选全放回来，精确率当场崩掉。清单存在但
+    漏写了某条、或写了闭集之外的理由（"不够重要"这类），才算越权剔除。
+    """
+    valid = {item["id"] for item in candidates}
+    kept = [item_id for item_id in kept_ids if item_id in valid]
+    if not isinstance(dropped, list):
+        return kept, [], {}, "legacy"
+
+    manifest = _drop_manifest(dropped)
+    kept_set = set(kept)
+    rescued = [
+        item["id"]
+        for item in candidates
+        if item["id"] not in kept_set and manifest.get(item["id"]) not in DROP_REASONS
+    ]
+    kept_set.update(rescued)
+    # 按候选顺序输出，不沿用模型给的顺序：同一输入两次运行的列表要一致。
+    ordered = [item["id"] for item in candidates if item["id"] in kept_set]
+    effective = {
+        item_id: why
+        for item_id, why in manifest.items()
+        if item_id in valid and item_id not in kept_set
+    }
+    return ordered, rescued, effective, "manifest"
+
+
 def decide_sector_news(
     sector: str,
     candidates: list[dict[str, Any]],
@@ -187,14 +279,14 @@ def decide_sector_news(
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS_PER_SECTOR,
     *,
     plan: dict[str, str] | None = None,
-) -> tuple[list[str], str, list[ToolCallRecord]]:
-    """Agent 决策循环：返回 (保留的id列表, 决策理由, 工具调用记录)。
+) -> SectorDecision:
+    """Agent 决策循环：返回本板块的决策结果。
 
     协议：模型每轮输出一个 JSON 动作（tool 或 final）。
     兜底：超出预算或输出无法解析时抛 AgentDecisionError，由调用方走规则兜底。
     """
     if not candidates:
-        return [], "无候选新闻", []
+        return SectorDecision(reason="无候选新闻")
 
     tool_calls: list[ToolCallRecord] = []
     observations: list[str] = []
@@ -222,8 +314,20 @@ def decide_sector_news(
             kept = action.get("kept_ids")
             if not isinstance(kept, list) or not all(isinstance(i, str) for i in kept):
                 continue
-            valid = {c["id"] for c in candidates}
-            return [i for i in kept if i in valid], str(action.get("reason", "")), tool_calls
+            kept_ids, rescued, manifest, mode = guard_over_filtering(
+                candidates, kept, action.get("dropped")
+            )
+            reason = str(action.get("reason", ""))
+            if rescued:
+                note = (
+                    f"校准护栏救回 {len(rescued)} 条（{', '.join(rescued)}）："
+                    f"剔除理由缺失或不在闭集内"
+                )
+                reason = f"{reason}；{note}" if reason else note
+            return SectorDecision(
+                kept_ids=kept_ids, reason=reason, tool_calls=tool_calls,
+                rescued=rescued, drop_manifest=manifest, guard_mode=mode,
+            )
 
         if action["action"] == "tool":
             if len(tool_calls) >= max_tool_calls:
@@ -261,6 +365,7 @@ def run_agent(
     compare: bool = False,
     pipeline: str = PIPELINE_FULL,
     candidates_by_sector: dict[str, list[dict[str, Any]]] | None = None,
+    decisions_only: bool = False,
 ) -> AgentReport:
     """先复核分类决策，再排序生成日报；仅对比运行记录用于评测的候选快照。
 
@@ -271,6 +376,8 @@ def run_agent(
     增量过滤，直接使用给定候选。评测必须在同一批候选上比较，重新抓取
     会得到另一批新闻，指标无法与已标注的 gold 集对齐。
     """
+    if decisions_only and push:
+        raise ValueError("仅评测决策时不能推送")
     if pipeline not in PIPELINES:
         raise ValueError(f"未知的 pipeline「{pipeline}」，可选：{'、'.join(PIPELINES)}")
     use_llm = llm is not None and pipeline != PIPELINE_RULES
@@ -305,7 +412,7 @@ def run_agent(
             items = fetched.get("items", [])
             result.fetched = len(items)
 
-            fresh = call_tool("filter_new_news", {"items": items})
+            fresh = call_tool("filter_new_news", {"items": items, "sector": sector})
             if fresh.get("error"):
                 result.error = f"filter_new_news: {fresh['error']}"
                 logger.warning("板块「%s」增量过滤失败，继续使用返回的候选新闻", sector)
@@ -330,13 +437,16 @@ def run_agent(
             if pipeline in _PLANNER_PIPELINES:
                 plan = _plan_sector(sector, candidates, decision_llm)
             try:
-                kept_ids, reason, records = decide_sector_news(
+                decision = decide_sector_news(
                     sector, candidates, decision_llm, max_tool_calls=max_tool_calls_per_sector,
                     plan=plan,
                 )
-                result.tool_calls = records
-                result.agent_reason = reason
-                kept_set = set(kept_ids)
+                result.tool_calls = decision.tool_calls
+                result.agent_reason = decision.reason
+                result.rescued_ids = decision.rescued
+                result.drop_manifest = decision.drop_manifest
+                result.guard_mode = decision.guard_mode
+                kept_set = set(decision.kept_ids)
                 result.kept = [c for c in candidates if c["id"] in kept_set]
                 if result.kept and pipeline in _CRITIC_PIPELINES:
                     critic_removed, critic_reason = _review_selection(
@@ -359,9 +469,17 @@ def run_agent(
                 "rules_selected": _rules_snapshot(sector, candidates),
             }
 
-        if result.kept:
+        dedupe_removed: list[str] = []
+        if result.kept and not decisions_only:
+            frame = pd.DataFrame(result.kept)
+            if "发布时间" not in frame:
+                frame["发布时间"] = ""
+            unique_ids = set(deduplicate_news(frame)["id"])
+            dedupe_removed = [item["id"] for item in result.kept if item["id"] not in unique_ids]
             analyzed = []
             for item in result.kept:
+                if item["id"] not in unique_ids:
+                    continue
                 sentiment = call_tool(
                     "analyze_sentiment",
                     {"title": item.get("title", ""), "content": item.get("summary", ""),
@@ -375,8 +493,9 @@ def run_agent(
                 "compose_digest",
                 {"sector": sector, "items": result.kept},
             )
-            if not digest.get("error"):
-                report.digests[sector] = digest.get("digest", "")
+            text = digest.get("digest")
+            if not digest.get("error") and isinstance(text, str) and text.strip():
+                report.digests[sector] = text
 
         report.sectors.append(result)
         report.trace.append(
@@ -390,8 +509,12 @@ def run_agent(
                 "kept_items": [_trace_item(item) for item in result.kept],
                 "agent_fallback": result.agent_fallback,
                 "agent_reason": result.agent_reason,
+                "rescued": result.rescued_ids,
+                "drop_manifest": result.drop_manifest,
+                "guard_mode": result.guard_mode,
                 "plan": plan,
                 "critic_removed": critic_removed,
+                "dedupe_removed": dedupe_removed,
                 "critic_reason": critic_reason,
                 "llm_calls": result.llm_calls,
                 "tool_calls": [

@@ -77,6 +77,14 @@ def test_filter_new_news_cache_failure_keeps_all(monkeypatch):
     assert out["kept"] == 2 and out["error"]
 
 
+def test_filter_new_news_scopes_seen_urls_and_preserves_unlinked_rows(monkeypatch):
+    cached = {**SAMPLE_ROWS[0], "sector": "半导体芯片"}
+    _patch_cache(monkeypatch, _news_df([cached]))
+    items = [SAMPLE_ROWS[0], {"标题": "无链接新闻", "原文链接": None}]
+    assert dedupe.filter_new_news(FilterNewNewsInput(items=items, sector="人工智能"))["items"] == items
+    assert dedupe.filter_new_news(FilterNewNewsInput(items=items, sector="半导体芯片"))["items"] == items[1:]
+
+
 # ---------- classify ----------
 
 def test_classify_rule_hit_without_llm():

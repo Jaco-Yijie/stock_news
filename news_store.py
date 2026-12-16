@@ -393,36 +393,68 @@ def deduplicate_cache(df: pd.DataFrame) -> pd.DataFrame:
         deduped_frames.append(_deduplicate_cache_group(sector_df, sector, "sector_news"))
 
     external_df = normalized[normalized["news_type"].eq("external_event")]
-    if not external_df.empty:
-        deduped_frames.append(_deduplicate_cache_group(external_df, "", "external_event"))
+    for _, category_df in external_df.groupby("event_category", sort=False):
+        deduped_frames.append(_deduplicate_cache_group(category_df, "", "external_event"))
 
     return combine_cache_frames(deduped_frames)
+
+
+def _incremental_key(record: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """增量判重键：与 deduplicate_cache 的分组口径保持一致。
+
+    同一篇稿子可能同时属于多个板块（AI 芯片既进人工智能也进半导体芯片），
+    外部事件也会跨事件类别重复。只按链接判重会让先落库的那个分组独占这条
+    新闻，其余分组从此再也拿不到它。
+    """
+    link = _normalize_link_for_dedupe(record.get("link"))
+    if not link:
+        return None
+    if record["news_type"] == "external_event":
+        return ("external_event", "", record["event_category"], link)
+    return ("sector_news", record["sector"], "", link)
+
+
+def _has_group_dimension(record: dict[str, Any]) -> bool:
+    """这条新闻是否有可用的分组维度。
+
+    板块新闻按 sector 分组，外部事件按 event_category 分组（sector 恒为空），
+    两者的分组口径见 deduplicate_cache。都没有时只能退化为全库链接判重。
+    """
+    if str(record.get("news_type") or "") == "external_event":
+        return True
+    return bool(str(record.get("sector") or ""))
 
 
 def filter_incremental_news(
     existing_cache: pd.DataFrame,
     fetched_cache: pd.DataFrame,
 ) -> pd.DataFrame:
-    """按链接判重挑出新增新闻。
+    """挑出库里还没有的新闻。
 
-    以前按"组内最新发布时间"截断，上游返回乱序时会漏掉新闻；
-    链接判重不依赖时间顺序。没有链接的行保守保留，交给后续去重处理。
+    判重键见 _incremental_key：按 (类型, 板块, 事件类别, 链接) 比对，
+    与 deduplicate_cache 的分组一致。抓取侧既没有板块也没有事件类别时
+    （工具层未传板块的旧调用）退化为全库链接判重，宁可少留也不重复推送。
+    没有链接的行保守保留。结果索引保留在标准化抓取表中的行号。
     """
     existing = _normalize_cache_frame(existing_cache)
     fetched = _normalize_cache_frame(fetched_cache)
     if fetched.empty or existing.empty:
         return fetched
 
-    existing_links = {
-        normalized
-        for link in existing["link"]
-        if (normalized := _normalize_link_for_dedupe(link))
+    existing_keys = {
+        key for record in existing.to_dict("records") if (key := _incremental_key(record))
     }
-    keep_mask = [
-        not (normalized := _normalize_link_for_dedupe(link)) or normalized not in existing_links
-        for link in fetched["link"]
-    ]
-    return _normalize_cache_frame(fetched[keep_mask])
+    existing_links = {key[3] for key in existing_keys}
+    keep_mask = []
+    for record in fetched.to_dict("records"):
+        key = _incremental_key(record)
+        if key is None:
+            keep_mask.append(True)
+        elif _has_group_dimension(record):
+            keep_mask.append(key not in existing_keys)
+        else:
+            keep_mask.append(key[3] not in existing_links)
+    return fetched.loc[keep_mask]
 
 
 def merge_cache(

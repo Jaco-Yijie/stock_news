@@ -230,7 +230,7 @@ python -m agent.eval gate --gold data/gold_set.jsonl --min-rules-f1 0.80 --min-s
 - **配对检验**：两侧评的是同一批候选，所以用 McNemar 而非独立样本检验。
 - **固定候选快照**：评测必须在同一批候选上比较。重新抓取会得到另一批新闻，指标无法与已标注的 gold 集对齐。
 
-当前 gold 集覆盖 8 个板块 295 条（keep 204 / drop 91）。Agent（full）F1 = 0.808、Precision 0.953、Recall 0.701；规则基线 F1 = 0.818、Precision 0.692、Recall 1.000；McNemar p = 0.068，差异不显著。
+gold 集覆盖 8 个板块、295 条候选（keep 204 / drop 91）。当前 Agent（`full`）精确率 0.943、召回 0.980、F1 0.962；同一配置连跑两次 F1 为 0.962 / 0.947，**约 0.015 的运行间漂移**，因此小于 0.02 的差异不作结论。规则基线 F1 0.818。完整数据、归因与剩余误差见 [docs/EVAL.md §10](docs/EVAL.md)。
 
 指标口径、标注标准、显著性检验细节、已知局限见 **[docs/EVAL.md](docs/EVAL.md)**。
 
@@ -239,9 +239,11 @@ python -m agent.eval gate --gold data/gold_set.jsonl --min-rules-f1 0.80 --min-s
 `data/gold_candidates.jsonl` 是 295 条候选的完整快照（标题、正文、时间、链接、来源、标签）。用 `--replay` 在同一批上重跑 Agent：
 
 ```bash
-python -m agent.run_agent --all --replay data/gold_candidates.jsonl \
-    --pipeline full --compare --trace-out trace_full.jsonl
-python -m agent.eval run --gold data/gold_set.jsonl --out eval_report.md
+trace=$(mktemp)
+python -m agent.run_agent --replay data/gold_candidates.jsonl \
+    --pipeline full --compare --decisions-only --date 2026-12-15 --trace-out "$trace"
+python -m agent.eval gate --gold data/gold_set.jsonl --trace "$trace" \
+    --min-agent-f1 0.90 --min-rules-f1 0.80 --min-samples 295
 ```
 
 - 命中快照的板块**跳过抓取与增量过滤**，直接使用给定候选
@@ -413,9 +415,10 @@ Streamlit Community Cloud 要点：
 ## 已知限制
 
 - 依赖第三方数据源，上游接口不稳定时抓取可能失败，此时会降级到备用源并在报告中标注
-- 增量刷新依赖 `publish_time`，上游时间字段缺失或异常时可能重复抓取
+- 增量刷新按板块或事件类别和规范化链接判重；缺链接的条目保守保留，交给后续去重
 - 规则层的板块判断本质是关键词匹配，对行情类板块（黄金、半导体）过滤效果差，实测见 [docs/EVAL.md](docs/EVAL.md)
 - gold 集标注依据标题与摘要，未通读全文；且未做人工双标一致性检验
-- Agent 精确率显著高于规则（0.953 vs 0.692），但召回明显偏低（0.701 vs 1.000），F1 基本持平且未通过显著性检验；创新药板块存在过度过滤
-- 三个 LLM 档位（full / no-planner / no-critic / react-only）F1 差异在噪声范围内，Planner 与 Critic 目前未体现可测量的贡献
+- 分类评测按报道计分；日报另行去重、排序和截断，还没有测量最终日报事件覆盖率的独立标注集
+- 历史消融中 Planner 有时因输出格式不符被跳过，不能据此断言 Planner 无收益；修正契约后需重新比较
+- LLM 侧 `temperature=0` 不足以保证复现：同一批候选隔天重跑，创新药召回在 0.414～0.552 之间漂移。跨天比较前必须同日重跑基线
 - 本项目仅用于信息监控，不构成投资建议

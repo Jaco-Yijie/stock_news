@@ -6,6 +6,7 @@ import json
 import pytest
 
 import agent.graph as graph
+from agent import prompts
 from agent.graph import AgentDecisionError, decide_sector_news, run_agent
 
 
@@ -57,9 +58,9 @@ def test_parse_action_rejects_garbage(text):
 
 def test_decide_direct_final():
     llm = FakeLLM(['{"action": "final", "kept_ids": ["n0", "n999"], "reason": "保留芯片"}'])
-    kept, reason, records = decide_sector_news("半导体芯片", CANDIDATES, llm)
-    assert kept == ["n0"]  # n999 不在候选中，被过滤
-    assert "芯片" in reason and records == []
+    decision = decide_sector_news("半导体芯片", CANDIDATES, llm)
+    assert decision.kept_ids == ["n0"]  # n999 不在候选中，被过滤
+    assert "芯片" in decision.reason and decision.tool_calls == []
 
 
 def test_decide_calls_whitelisted_tool_then_final(monkeypatch):
@@ -72,10 +73,11 @@ def test_decide_calls_whitelisted_tool_then_final(monkeypatch):
         '{"action": "tool", "tool": "classify_news", "args": {"title": "今日天气晴朗", "sector": "半导体芯片"}}',
         '{"action": "final", "kept_ids": ["n0"], "reason": "n1复核不相关"}',
     ])
-    kept, _, records = decide_sector_news("半导体芯片", CANDIDATES, llm)
-    assert kept == ["n0"]
+    decision = decide_sector_news("半导体芯片", CANDIDATES, llm)
+    assert decision.kept_ids == ["n0"]
     assert calls and calls[0][0] == "classify_news"
-    assert len(records) == 1 and records[0].ok and records[0].latency_ms >= 0
+    assert len(decision.tool_calls) == 1
+    assert decision.tool_calls[0].ok and decision.tool_calls[0].latency_ms >= 0
 
 
 def test_decide_rejects_non_whitelisted_tool(monkeypatch):
@@ -84,8 +86,8 @@ def test_decide_rejects_non_whitelisted_tool(monkeypatch):
         '{"action": "tool", "tool": "push_telegram", "args": {}}',
         '{"action": "final", "kept_ids": [], "reason": "放弃"}',
     ])
-    kept, _, records = decide_sector_news("半导体芯片", CANDIDATES, llm)
-    assert kept == [] and records == []  # 白名单外工具不执行
+    decision = decide_sector_news("半导体芯片", CANDIDATES, llm)
+    assert decision.kept_ids == [] and decision.tool_calls == []  # 白名单外工具不执行
 
 
 def test_decide_budget_exhausted_raises(monkeypatch):
@@ -102,14 +104,14 @@ def test_decide_unparseable_retries_then_final():
         "让我想想……",
         '{"action": "final", "kept_ids": ["n1"], "reason": "都行"}',
     ])
-    kept, _, _ = decide_sector_news("半导体芯片", CANDIDATES, llm)
-    assert kept == ["n1"]
+    decision = decide_sector_news("半导体芯片", CANDIDATES, llm)
+    assert decision.kept_ids == ["n1"]
 
 
 def test_decide_empty_candidates_short_circuits():
     llm = FakeLLM([])
-    kept, reason, records = decide_sector_news("半导体芯片", [], llm)
-    assert kept == [] and records == [] and llm.calls == []
+    decision = decide_sector_news("半导体芯片", [], llm)
+    assert decision.kept_ids == [] and decision.tool_calls == [] and llm.calls == []
 
 
 # ---------- run_agent 全流程（工具层全部 mock）----------
@@ -388,3 +390,185 @@ def test_replay_falls_back_to_fetch_for_sectors_not_provided(mock_tools):
                        candidates_by_sector={"黄金": [{"标题": "金价", "新闻内容": ""}]})
     assert report.sectors[0].fetched == 2   # 来自 mock_tools 的 fetch
     assert report.trace[0]["replay"] is False
+
+
+# ---------- 过度过滤校准护栏 ----------
+# 缺陷背景：gold 集上创新药板块 Agent 精确率 1.000、召回率 0.414（F1 0.585 vs
+# 规则 0.879）。执行器把"不是核心进展""只是产业园配套"当成剔除理由——它做的是
+# 重要性判定，而系统的定位是相关性过滤器。护栏把剔除理由收成闭集：表达不了
+# "不够重要"，越权剔除就会被自动救回。
+
+GUARD_CANDIDATES = [
+    {"id": "n0", "title": "某药企III期临床达主要终点", "summary": "具体事件"},
+    {"id": "n1", "title": "北上海生物医药产业园启动生态焕新行动", "summary": "板块产业动态"},
+    {"id": "n2", "title": "金价回涨，逼近3700美元关口", "summary": "纯行情播报"},
+]
+
+
+def _final(kept: list[str], dropped=None, reason: str = "取舍") -> str:
+    payload = {"action": "final", "kept_ids": kept, "reason": reason}
+    if dropped is not None:
+        payload["dropped"] = dropped
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def test_drop_reasons_is_closed_set():
+    assert set(graph.DROP_REASONS) == {
+        "off_topic", "pure_quote", "advertisement", "tangential",
+    }
+    assert all(desc.strip() for desc in graph.DROP_REASONS.values())
+
+
+def test_legal_drop_reason_is_honoured():
+    llm = FakeLLM([_final(["n0", "n1"], [{"id": "n2", "why": "pure_quote"}])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0", "n1"]
+    assert decision.rescued == []
+    assert decision.drop_manifest == {"n2": "pure_quote"}
+    assert decision.guard_mode == "manifest"
+
+
+def test_importance_based_drop_is_rescued():
+    """闭集里没有"不够重要"，这正是本缺陷的原始形态。"""
+    llm = FakeLLM([_final(["n0"], [
+        {"id": "n1", "why": "not_important"},
+        {"id": "n2", "why": "pure_quote"},
+    ])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0", "n1"]   # n1 救回，n2 的理由合法、仍然剔除
+    assert decision.rescued == ["n1"]
+    assert decision.drop_manifest == {"n2": "pure_quote"}
+    assert "救回" in decision.reason and "n1" in decision.reason
+
+
+def test_unlisted_drop_is_rescued():
+    """清单漏写等于没给理由，按救回处理。"""
+    llm = FakeLLM([_final(["n0"], [{"id": "n2", "why": "pure_quote"}])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0", "n1"]
+    assert decision.rescued == ["n1"]
+
+
+def test_malformed_manifest_entry_is_rescued():
+    llm = FakeLLM([_final(["n0"], ["n1", {"id": "n2", "why": "pure_quote"}])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0", "n1"]
+    assert decision.rescued == ["n1"]
+
+
+def test_legacy_final_without_manifest_keeps_previous_behaviour():
+    """没有 dropped 字段（旧协议或清单整体不可解析）时沿用旧语义，不擅自救回。
+
+    否则一次 schema 失误就会把整批候选全放回来，精确率当场崩掉。
+    """
+    llm = FakeLLM([_final(["n0"])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0"] and decision.rescued == []
+    assert decision.guard_mode == "legacy" and decision.drop_manifest == {}
+
+
+def test_unparseable_manifest_falls_back_to_legacy():
+    llm = FakeLLM([_final(["n0"], "n1,n2")])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0"] and decision.guard_mode == "legacy"
+
+
+def test_rescued_items_follow_candidate_order():
+    """救回后按候选顺序输出，保证同一输入两次运行结果一致。
+
+    模型给的顺序是 ["n2"]，救回 n1 后正确结果是 ["n1", "n2"] 而不是 ["n2", "n1"]。
+    """
+    llm = FakeLLM([_final(["n2"], [
+        {"id": "n0", "why": "off_topic"},
+        {"id": "n1", "why": "too_small"},
+    ])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n1", "n2"]
+    assert decision.rescued == ["n1"]
+
+
+def test_executor_prompt_teaches_closed_set():
+    prompt = prompts.executor_system_prompt("- classify_news: 复核归属", 12)
+    for code in graph.DROP_REASONS:
+        assert code in prompt
+    assert "宁可剔除" not in prompt          # 旧的"拿不准就剔除"已在源头移除
+    assert "相关性" in prompt                 # 判定口径明确为相关性而非重要性
+
+
+def test_critic_prompt_forbids_importance_removal():
+    assert "不够重要" in prompts.CRITIC_SYSTEM_PROMPT
+
+
+def test_run_agent_trace_records_rescued_ids(mock_tools):
+    llm = FakeLLM([
+        _final(["n0"], [{"id": "n1", "why": "not_important"}]),
+        '{"remove_ids": [], "reason": "相关"}',
+    ])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="react-only")
+
+    assert [i["title"] for i in report.sectors[0].kept] == [
+        "某公司发布新一代AI芯片", "今日天气晴朗",
+    ]
+    assert report.trace[0]["rescued"] == ["n1"]
+    assert report.sectors[0].rescued_ids == ["n1"]
+
+
+def test_kept_wins_over_conflicting_drop_entry():
+    """同一条既出现在 kept_ids 又出现在 dropped 里时以保留为准。"""
+    llm = FakeLLM([_final(["n0"], [
+        {"id": "n0", "why": "pure_quote"},
+        {"id": "n1", "why": "off_topic"},
+        {"id": "n2", "why": "pure_quote"},
+    ])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0"]
+    assert decision.drop_manifest == {"n1": "off_topic", "n2": "pure_quote"}
+
+
+def test_manifest_ids_outside_candidates_are_ignored():
+    llm = FakeLLM([_final(["n0", "n1", "n2"], [{"id": "n404", "why": "off_topic"}])])
+    decision = decide_sector_news("创新药", GUARD_CANDIDATES, llm)
+    assert decision.kept_ids == ["n0", "n1", "n2"]
+    assert decision.drop_manifest == {} and decision.rescued == []
+
+
+@pytest.mark.parametrize("focus", [["临床进展", "产业政策"], "临床进展；产业政策"])
+def test_planner_accepts_themes_and_sees_candidates_beyond_the_first_five(focus):
+    candidates = [{"title": f"候选 {i}"} for i in range(7)]
+    llm = FakeLLM([json.dumps({"focus": focus, "tool_strategy": "分类存疑时复核"})])
+    plan = graph._plan_sector("创新药", candidates, llm)
+    assert plan == {"focus": "临床进展；产业政策", "tool_strategy": "分类存疑时复核"}
+    assert json.loads(llm.calls[0][1])["titles"][-1] == "候选 6"
+
+
+@pytest.mark.parametrize("focus", [[], ["有效", 42], ["a", "b", "c", "d"]])
+def test_planner_rejects_invalid_themes(focus):
+    llm = FakeLLM([json.dumps({"focus": focus, "tool_strategy": "分类复核"})])
+    assert graph._plan_sector("创新药", CANDIDATES, llm) is None
+
+
+@pytest.mark.parametrize("decisions_only", [False, True])
+def test_same_event_is_deduped_for_digest_not_classification(mock_tools, decisions_only):
+    replay = {"创新药": [
+        {"标题": "药企临床申请获受理", "原文链接": "https://a.test/a", "发布时间": "2026-11-16 09:00"},
+        {"标题": "药企临床申请获受理", "原文链接": "https://a.test/b", "发布时间": "2026-11-16 10:00"},
+    ]}
+    llm = FakeLLM([_final(["n0"], [{"id": "n1", "why": "duplicate"}])])
+    report = run_agent(["创新药"], "2026-11-16", llm, pipeline="react-only", compare=True,
+                       candidates_by_sector=replay, decisions_only=decisions_only)
+    trace = report.trace[0]
+    assert [item["id"] for item in trace["agent_selected"]] == ["n0", "n1"]
+    assert trace["rescued"] == ["n1"]
+    assert trace["dedupe_removed"] == ([] if decisions_only else ["n0"])
+    assert [item["id"] for item in trace["kept_items"]] == (["n0", "n1"] if decisions_only else ["n1"])
+    assert bool(report.digests) != decisions_only
+
+
+def test_blank_digest_is_not_pushed(mock_tools, monkeypatch):
+    original = graph.call_tool
+    monkeypatch.setattr(graph, "call_tool", lambda name, args:
+                        {"digest": "  ", "error": None} if name == "compose_digest"
+                        else original(name, args))
+    llm = FakeLLM([_final(["n0"])])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="react-only", push=True)
+    assert not report.digests and not report.pushed and "push" not in mock_tools

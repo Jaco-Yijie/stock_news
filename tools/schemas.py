@@ -28,6 +28,8 @@ class FetchSectorNewsInput(BaseModel):
 class FilterNewNewsInput(BaseModel):
     """与历史缓存比对，只保留没出现过的新闻。"""
 
+    sector: str = Field(default="", description="板块名称；未指定时兼容旧调用，按全库链接过滤")
+
     items: list[dict[str, Any]] = Field(
         description="新闻字典列表，每条至少包含 标题/新闻内容/发布时间/链接 字段"
     )

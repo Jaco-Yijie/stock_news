@@ -1,4 +1,4 @@
-"""工具：增量过滤。与历史缓存比对，只保留没推送过的新闻。"""
+"""工具：增量过滤。与历史缓存比对，只保留尚未入库的新闻。"""
 from __future__ import annotations
 
 from typing import Any
@@ -31,20 +31,13 @@ def filter_new_news(input: FilterNewNewsInput) -> dict[str, Any]:
         }
 
     # 缓存内部是英文列（link/title/...），先转到缓存格式再判重，输出转回展示格式
-    fetched_cache = news_store.display_to_cache("", pd.DataFrame(input.items))
+    fetched_cache = news_store.display_to_cache(input.sector, pd.DataFrame(input.items))
     filtered = news_store.filter_incremental_news(cache.data, fetched_cache)
     if filtered.empty:
         return {"total_in": len(input.items), "kept": 0,
                 "dropped": len(input.items), "items": [], "error": None}
 
-    kept_links = {str(v) for v in filtered["link"]}
-    kept = [
-        item for item in input.items
-        if str(item.get("原文链接", "")) in kept_links
-    ]
-    # 无链接的行按保守策略保留（与 filter_incremental_news 行为一致）
-    if not kept and all(not str(i.get("原文链接", "")) for i in input.items):
-        kept = input.items
+    kept = [input.items[position] for position in filtered.index]
 
     return {
         "total_in": len(input.items),

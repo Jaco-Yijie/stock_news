@@ -45,7 +45,7 @@ def test_stream_items_from_one_source_are_not_collapsed_by_link_dedupe():
 
 def test_incremental_filter_keeps_new_stream_items_when_cache_already_has_one():
     frame = _telegraph_frame()
-    existing = news_store.display_to_cache("半导体芯片", frame.iloc[[0]], fetched_at="2026-11-18T01:00:00Z")
+    existing = news_store.display_to_cache("银行", frame.iloc[[0]], fetched_at="2026-11-18T01:00:00Z")
     fetched = news_store.display_to_cache("银行", frame, fetched_at="2026-11-18T01:30:00Z")
 
     incremental = news_store.filter_incremental_news(existing, fetched)

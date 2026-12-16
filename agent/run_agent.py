@@ -40,7 +40,11 @@ def main() -> int:
     parser.add_argument("--pipeline", choices=PIPELINES, default="full",
                         help="消融档位：full 完整链路，no-planner / no-critic / "
                              "react-only 逐层关闭，rules 不调 LLM 只做基线")
+    parser.add_argument("--decisions-only", action="store_true",
+                        help="仅评测分类，不生成日报、不推送；需配合 --replay --compare")
     args = parser.parse_args()
+    if args.decisions_only and (not args.replay or not args.compare or args.push):
+        parser.error("--decisions-only 需要 --replay --compare，且不能与 --push 同用")
 
     snapshot = load_candidates(args.replay) if args.replay else None
 
@@ -69,17 +73,22 @@ def main() -> int:
         print(f"[info] 重放 {len(sectors)} 个板块 / "
               f"{sum(len(v) for v in snapshot.values())} 条候选", file=sys.stderr)
 
-    llm, reason = load_llm_verifier_from_env()
-    if llm is None:
-        print(f"[warn] {reason} 将走规则兜底。", file=sys.stderr)
-    else:
-        set_llm_verifier(llm)
+    llm = None
+    if args.pipeline != "rules" or not args.decisions_only:
+        llm, reason = load_llm_verifier_from_env()
+        if llm is None:
+            if args.decisions_only:
+                print(f"[error] {reason}；评测不允许规则兜底。", file=sys.stderr)
+                return 2
+            print(f"[warn] {reason} 将走规则兜底。", file=sys.stderr)
+        elif not args.decisions_only:
+            set_llm_verifier(llm)
 
     report = run_agent(
         sectors, date=args.date, llm=llm, push=args.push and not args.dry_run,
         bad_cases_path=args.bad_cases, feedback_cases_path=args.feedback_cases,
         compare=args.compare, pipeline=args.pipeline,
-        candidates_by_sector=snapshot,
+        candidates_by_sector=snapshot, decisions_only=args.decisions_only,
     )
 
     with open(args.trace_out, "a", encoding="utf-8") as fh:

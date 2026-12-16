@@ -426,6 +426,48 @@ def apply_trace(
     return {"rows": rows, "filled": filled, "missing": missing}
 
 
+def gate_replay_rows(
+    gold_rows: list[dict[str, Any]],
+    trace: dict[tuple[str, str], dict[str, Any]],
+    *,
+    pipeline: str,
+    require_agent: bool,
+) -> list[dict[str, Any]]:
+    """仅用本次重放的预测；兜底、缺失快照和不完整覆盖不能通过门禁。"""
+    indexes: dict[str, dict[tuple[str, str], bool]] = {"rules": {}, "agent": {}}
+    for record in trace.values():
+        if (record.get("pipeline") != pipeline or not record.get("replay")
+                or record.get("snapshot_error")):
+            continue
+        candidates = record.get("candidate_items")
+        if not isinstance(candidates, list):
+            continue
+        sector = record["sector"]
+        for side in indexes:
+            if side == "agent" and (record.get("agent_fallback") or not record.get("llm_calls")):
+                continue
+            selected = record.get(f"{side}_selected")
+            if isinstance(selected, list):
+                kept = _keys(selected)
+                indexes[side].update({(sector, key): key in kept for key in _keys(candidates)})
+    rows = []
+    missing = Counter()
+    for row in gold_rows:
+        if row.get("gold") not in (GOLD_KEEP, GOLD_DROP):
+            continue
+        key = (row.get("sector") or "", item_key(row))
+        fresh = dict(row, pipeline=pipeline)
+        for side, index in indexes.items():
+            fresh[f"{side}_kept"] = index.get(key)
+            if key not in index and (side == "rules" or require_agent):
+                missing[side] += 1
+        rows.append(fresh)
+    if not rows or missing:
+        raise ValueError(f"重放覆盖不足：标注 {len(rows)} 条，缺规则预测 {missing['rules']} 条，"
+                         f"缺有效 Agent 预测 {missing['agent']} 条")
+    return rows
+
+
 def gate(
     gold_rows: list[dict[str, Any]],
     *,
@@ -594,6 +636,8 @@ def main() -> int:
     check.add_argument("--min-rules-f1", type=float, default=None)
     check.add_argument("--min-agent-f1", type=float, default=None)
     check.add_argument("--min-samples", type=int, default=None)
+    check.add_argument("--trace", nargs="+", help="仅使用本次重放预测，要求完整覆盖")
+    check.add_argument("--pipeline", default="full", help="--trace 对应的重放档位")
 
     args = parser.parse_args()
     if args.command == "sample":
@@ -627,8 +671,15 @@ def main() -> int:
         return 0
 
     if args.command == "gate":
+        gold = load_gold(args.gold)
+        if args.trace:
+            try:
+                gold = gate_replay_rows(gold, load_trace(args.trace), pipeline=args.pipeline,
+                                        require_agent=args.min_agent_f1 is not None)
+            except (OSError, ValueError) as exc:
+                parser.exit(1, f"评测门禁失败：{exc}\n")
         report = gate(
-            load_gold(args.gold),
+            gold,
             rules_min_f1=args.min_rules_f1,
             agent_min_f1=args.min_agent_f1,
             min_samples=args.min_samples,
