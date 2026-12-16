@@ -1,0 +1,19 @@
+docs/项目复盘.md
+  s_429399355b90d2::t_9ec17b98e23555 1-270
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.5",
+  "base_commit_sha": "2e79781d737b565b0aa2d33f64e41af30f15d896",
+  "prompts": {},
+  "sessions": {
+    "s_429399355b90d2": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-41d1bedb-302b-4376-8616-289a6c3ba7dc",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    }
+  }
+}
