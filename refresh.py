@@ -163,12 +163,34 @@ def fetch_refresh_cache(
     return combine_cache_frames(fetched_frames), sector_warnings, external_warnings
 
 
+def _index_cache_for_rag(
+    cache: pd.DataFrame,
+    rag_store: Any,
+    embedder: Any,
+    warnings_by_event: dict[str, list[str]],
+) -> None:
+    """合并缓存后增量入库 RAG 索引；失败只告警，不影响刷新主流程。"""
+    if rag_store is None or embedder is None:
+        return
+    try:
+        from rag.index import index_cache_frame
+
+        index_cache_frame(cache, rag_store, embedder)
+    except Exception as exc:  # noqa: BLE001 - 索引是旁路，不能拖垮抓取
+        warnings_by_event.setdefault("RAG 索引", []).append(
+            f"RAG 索引更新失败：{type(exc).__name__}: {exc}"
+        )
+
+
 def run_incremental_refresh(
     selected_sectors: list[str],
     sectors_config: dict[str, Any],
     external_events: dict[str, list[Any]],
     event_to_sectors: dict[str, list[str]],
     llm_verifier: LLMVerifier | None = None,
+    *,
+    rag_store: Any = None,
+    embedder: Any = None,
 ) -> RefreshOutcome:
     existing_result = read_cache()
     if existing_result.error:
@@ -214,6 +236,7 @@ def run_incremental_refresh(
     cache_warnings = [*cache_refilter_warnings, *merge_refilter_warnings]
     if cache_warnings:
         warnings_by_event.setdefault("缓存重过滤", []).extend(cache_warnings)
+    _index_cache_for_rag(merged_cache, rag_store, embedder, warnings_by_event)
 
     return RefreshOutcome(
         cache=merged_cache,
@@ -232,6 +255,8 @@ def run_full_refresh(
     llm_verifier: LLMVerifier | None = None,
     *,
     preserve_unselected: bool = False,
+    rag_store: Any = None,
+    embedder: Any = None,
 ) -> RefreshOutcome:
     fetched_cache, warnings_by_sector, warnings_by_event = fetch_refresh_cache(
         selected_sectors,
@@ -275,6 +300,7 @@ def run_full_refresh(
     external_mask = existing.data["news_type"].eq("external_event")
     retained = existing.data[(external_mask & event_keep) | (~external_mask & sector_keep)]
     combined, _ = merge_cache(retained, rebuilt_cache)
+    _index_cache_for_rag(combined, rag_store, embedder, warnings_by_event)
 
     return RefreshOutcome(
         cache=combined,

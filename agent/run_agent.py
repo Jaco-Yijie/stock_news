@@ -42,6 +42,8 @@ def main() -> int:
                              "react-only 逐层关闭，rules 不调 LLM 只做基线")
     parser.add_argument("--decisions-only", action="store_true",
                         help="仅评测分类，不生成日报、不推送；需配合 --replay --compare")
+    parser.add_argument("--compact", action="store_true",
+                        help="实验档：精简三阶段决策提示和 Executor 检索上下文")
     args = parser.parse_args()
     if args.decisions_only and (not args.replay or not args.compare or args.push):
         parser.error("--decisions-only 需要 --replay --compare，且不能与 --push 同用")
@@ -88,7 +90,7 @@ def main() -> int:
         sectors, date=args.date, llm=llm, push=args.push and not args.dry_run,
         bad_cases_path=args.bad_cases, feedback_cases_path=args.feedback_cases,
         compare=args.compare, pipeline=args.pipeline,
-        candidates_by_sector=snapshot, decisions_only=args.decisions_only,
+        candidates_by_sector=snapshot, decisions_only=args.decisions_only, compact=args.compact,
     )
 
     with open(args.trace_out, "a", encoding="utf-8") as fh:

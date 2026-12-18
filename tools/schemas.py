@@ -62,6 +62,19 @@ class SearchHistoryInput(BaseModel):
     limit: int = Field(default=10, ge=1, le=50, description="最多返回条数，按时间倒序")
 
 
+class SearchNewsInput(BaseModel):
+    """用混合检索（向量 + 关键词）在已索引的新闻正文中查相关片段。
+
+    适合：标题信息不足、需要看正文确认是否属于板块，或想找同类历史事件时。
+    """
+
+    query: str = Field(description="检索问题或关键词，如「某公司固态电池量产进展」「创新药 III 期临床」")
+    sector: str = Field(default="", description="可选：只在该板块内检索，留空表示全库")
+    date_from: str = Field(default="", description="可选：起始日期 YYYY-MM-DD（按发布时间过滤）")
+    date_to: str = Field(default="", description="可选：结束日期 YYYY-MM-DD（按发布时间过滤）")
+    limit: int = Field(default=5, ge=1, le=10, description="最多返回片段数，默认 5")
+
+
 class RankNewsInput(BaseModel):
     """按重要性（政策>产业事件>一般资讯>个股异动）对新闻排序。"""
 
@@ -71,12 +84,17 @@ class RankNewsInput(BaseModel):
 
 
 class ComposeDigestInput(BaseModel):
-    """用 LLM 把一个板块的当日新闻归纳为 3-5 句中文日报。"""
+    """用 LLM 把一个板块的当日新闻归纳为 3-5 句中文日报，可带检索片段引用。"""
 
     sector: str = Field(description="板块名称")
     items: list[dict[str, Any]] = Field(
         description="该板块当日新闻列表，每条含 标题/发布时间/新闻内容",
         max_length=20,
+    )
+    snippets: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=10,
+        description="可选的检索片段（含 title/snippet/link），传入后日报需按 [n] 标注引用并返回 citations",
     )
 
 

@@ -49,6 +49,32 @@ PROVIDER_DEFAULTS = {
 
 
 @dataclass(frozen=True)
+class LLMCallRecord:
+    """一次 ChatLLM 调用（含其内部全部传输层重试）的账本记录。"""
+
+    model: str
+    prompt_version: str
+    operation: str          # complete / verify
+    latency_ms: int
+    prompt_tokens: int
+    completion_tokens: int
+    attempts: int           # 传输层实际尝试次数
+    retried: bool           # attempts > 1
+    ok: bool
+    error: str | None = None
+
+
+class LLMCallRecorder:
+    """按调用顺序收集 LLMCallRecord，供成本/延迟统计与评测读取。"""
+
+    def __init__(self) -> None:
+        self.records: list[LLMCallRecord] = []
+
+    def record(self, record: LLMCallRecord) -> None:
+        self.records.append(record)
+
+
+@dataclass(frozen=True)
 class LLMProviderConfig:
     provider: str
     api_key: str
@@ -68,9 +94,11 @@ class ChatCompletionsLLMVerifier:
         config: LLMProviderConfig,
         post: Callable[..., Any] | None = None,
         sleep: Callable[[float], None] | None = None,
+        recorder: LLMCallRecorder | None = None,
     ) -> None:
         self.provider = config.provider
         self.model = config.model
+        self.recorder = recorder
         self.endpoint = config.endpoint
         self.prompt_version = config.prompt_version
         self.rule_version = config.rule_version
@@ -99,7 +127,7 @@ class ChatCompletionsLLMVerifier:
                     {"role": "user", "content": user_prompt},
                 ],
             }
-            data = self._post_json(payload)
+            data = self._post_json(payload, operation="verify")
             return parse_llm_validation(_extract_responses_content(data))
 
         payload: dict[str, Any] = {
@@ -118,7 +146,7 @@ class ChatCompletionsLLMVerifier:
         }
         if self.provider != "doubao":
             payload["response_format"] = {"type": "json_object"}
-        data = self._post_json(payload)
+        data = self._post_json(payload, operation="verify")
         content = (
             data.get("choices", [{}])[0]
             .get("message", {})
@@ -159,7 +187,9 @@ class ChatCompletionsLLMVerifier:
             if temperature is not None:
                 payload["temperature"] = effective
             return _extract_responses_content(
-                self._post_json(payload, timeout=self.complete_timeout)
+                self._post_json(
+                    payload, timeout=self.complete_timeout, operation="complete"
+                )
             )
 
         payload = {
@@ -171,7 +201,7 @@ class ChatCompletionsLLMVerifier:
             "temperature": effective,
             "max_tokens": DIGEST_MAX_TOKENS,
         }
-        data = self._post_json(payload, timeout=self.complete_timeout)
+        data = self._post_json(payload, timeout=self.complete_timeout, operation="complete")
         return (
             data.get("choices", [{}])[0]
             .get("message", {})
@@ -182,44 +212,90 @@ class ChatCompletionsLLMVerifier:
         self,
         payload: dict[str, Any],
         timeout: int | None = None,
+        operation: str = "complete",
     ) -> dict[str, Any]:
-        """发送一次 JSON 请求，对瞬时故障做指数退避重试。
+        """发送一次 JSON 请求，对瞬时故障做指数退避重试，并把调用记入 recorder。
 
         只重试超时、连接类异常与 429/5xx；鉴权和请求格式错误立刻抛出。
+        成功与失败都记一条：失败调用同样消耗了端到端延迟，漏记会让延迟
+        与重试率失真。
         """
         request_timeout = self.timeout if timeout is None else timeout
         last_attempt = self.max_attempts
-        for attempt in range(1, last_attempt + 1):
-            is_last = attempt >= last_attempt
-            try:
-                response = self._post(
-                    self.endpoint,
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                    timeout=request_timeout,
+        started = time.monotonic()
+        attempts = 0
+        try:
+            for attempt in range(1, last_attempt + 1):
+                attempts = attempt
+                is_last = attempt >= last_attempt
+                try:
+                    response = self._post(
+                        self.endpoint,
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                        timeout=request_timeout,
+                    )
+                except RETRYABLE_EXCEPTIONS:
+                    if is_last:
+                        raise
+                    self._sleep(self._backoff_delay(attempt))
+                    continue
+
+                status = getattr(response, "status_code", None)
+                if status in RETRYABLE_STATUS and not is_last:
+                    self._sleep(self._backoff_delay(attempt))
+                    continue
+
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise ValueError("LLM provider 返回内容必须是 JSON 对象")
+                prompt_tokens, completion_tokens = _extract_usage(data)
+                self._record(
+                    operation=operation, started=started, attempts=attempts,
+                    prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                    ok=True, error=None,
                 )
-            except RETRYABLE_EXCEPTIONS:
-                if is_last:
-                    raise
-                self._sleep(self._backoff_delay(attempt))
-                continue
-
-            status = getattr(response, "status_code", None)
-            if status in RETRYABLE_STATUS and not is_last:
-                self._sleep(self._backoff_delay(attempt))
-                continue
-
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("LLM provider 返回内容必须是 JSON 对象")
-            return data
+                return data
+        except Exception as exc:
+            self._record(
+                operation=operation, started=started, attempts=attempts,
+                prompt_tokens=0, completion_tokens=0, ok=False,
+                error=type(exc).__name__,
+            )
+            raise
 
         # for 循环在最后一次尝试后必然 return 或 raise，此处不可达。
         raise RuntimeError("LLM 重试循环异常终止")  # pragma: no cover
+
+    def _record(
+        self,
+        *,
+        operation: str,
+        started: float,
+        attempts: int,
+        prompt_tokens: int,
+        completion_tokens: int,
+        ok: bool,
+        error: str | None,
+    ) -> None:
+        if self.recorder is None:
+            return
+        self.recorder.record(LLMCallRecord(
+            model=self.model,
+            prompt_version=self.prompt_version,
+            operation=operation,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            attempts=attempts,
+            retried=attempts > 1,
+            ok=ok,
+            error=error,
+        ))
 
     def _backoff_delay(self, attempt: int) -> float:
         """第 attempt 次失败后的等待时间：backoff * 2^(attempt-1)。"""
@@ -264,7 +340,7 @@ def load_llm_verifier_from_env() -> tuple[ChatCompletionsLLMVerifier | None, str
         max_attempts=max_attempts,
         backoff_seconds=backoff_seconds,
     )
-    return ChatCompletionsLLMVerifier(config), None
+    return ChatCompletionsLLMVerifier(config, recorder=LLMCallRecorder()), None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -312,6 +388,27 @@ def _extract_responses_content(data: dict[str, Any]) -> str:
             return "".join(parts)
 
     return ""
+
+
+def _extract_usage(data: dict[str, Any]) -> tuple[int, int]:
+    """兼容 chat completions（prompt/completion）与 responses（input/output）两种 usage。"""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return 0, 0
+    prompt = usage.get("prompt_tokens")
+    if prompt is None:
+        prompt = usage.get("input_tokens", 0)
+    completion = usage.get("completion_tokens")
+    if completion is None:
+        completion = usage.get("output_tokens", 0)
+    return _as_token_count(prompt), _as_token_count(completion)
+
+
+def _as_token_count(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _system_prompt() -> str:

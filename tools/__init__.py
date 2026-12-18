@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from . import analyze, classify, dedupe, digest, fetch, history, push
+from . import analyze, classify, dedupe, digest, fetch, history, push, search_news
 from .schemas import (
     AnalyzeSentimentInput,
     ClassifyNewsInput,
@@ -25,6 +25,7 @@ from .schemas import (
     PushTelegramInput,
     RankNewsInput,
     SearchHistoryInput,
+    SearchNewsInput,
 )
 
 # (名称, 处理函数, 输入模型) —— Agent 的"手"
@@ -35,6 +36,7 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "analyze_sentiment", "fn": analyze.analyze_sentiment, "input_model": AnalyzeSentimentInput},
     {"name": "rank_news", "fn": analyze.rank_news, "input_model": RankNewsInput},
     {"name": "search_history", "fn": history.search_history, "input_model": SearchHistoryInput},
+    {"name": "search_news", "fn": search_news.search_news, "input_model": SearchNewsInput},
     {"name": "compose_digest", "fn": digest.compose_digest, "input_model": ComposeDigestInput},
     {"name": "push_telegram", "fn": push.push_telegram, "input_model": PushTelegramInput},
 ]
@@ -71,6 +73,6 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
 __all__ = [
     "TOOLS", "TOOL_BY_NAME", "tool_specs", "call_tool",
-    "analyze", "classify", "dedupe", "digest", "fetch", "history", "push",
+    "analyze", "classify", "dedupe", "digest", "fetch", "history", "push", "search_news",
     "BaseModel", "Callable",
 ]

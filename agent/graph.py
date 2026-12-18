@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ import pandas as pd
 
 from agent import prompts
 from fetcher import deduplicate_news
+from rag.retrieve import collect_searches
 from tools import call_tool, tool_specs
 
 logger = logging.getLogger(__name__)
@@ -28,7 +30,9 @@ class ChatLLM(Protocol):
 
 
 # 决策循环里允许 Agent 调用的只读工具白名单（写操作不在其中）
-EXECUTOR_ALLOWED_TOOLS = ("classify_news", "search_history")
+EXECUTOR_ALLOWED_TOOLS = ("classify_news", "search_history", "search_news")
+# no-rag 消融档：拿掉 search_news，其余不变
+EXECUTOR_ALLOWED_TOOLS_NO_RAG = ("classify_news", "search_history")
 
 # 允许的剔除类别，闭集。
 #
@@ -44,6 +48,8 @@ DROP_REASONS = {
 }
 
 DEFAULT_MAX_TOOL_CALLS_PER_SECTOR = 12
+MAX_RETRIEVAL_SNIPPETS = 10
+AUTO_RETRIEVE_PER_ITEM = 2
 
 # Planner / ReAct / Critic 必须确定性采样：同一批候选重复运行要得到同一份
 # 决策，否则对比实验与 bad case 回放无法复现。
@@ -54,25 +60,60 @@ PIPELINE_FULL = "full"
 PIPELINE_NO_PLANNER = "no-planner"
 PIPELINE_NO_CRITIC = "no-critic"
 PIPELINE_REACT_ONLY = "react-only"
+PIPELINE_NO_RAG = "no-rag"
 PIPELINE_RULES = "rules"
 PIPELINES = (
     PIPELINE_FULL, PIPELINE_NO_PLANNER, PIPELINE_NO_CRITIC,
-    PIPELINE_REACT_ONLY, PIPELINE_RULES,
+    PIPELINE_REACT_ONLY, PIPELINE_NO_RAG, PIPELINE_RULES,
 )
-_PLANNER_PIPELINES = (PIPELINE_FULL, PIPELINE_NO_CRITIC)
-_CRITIC_PIPELINES = (PIPELINE_FULL, PIPELINE_NO_PLANNER)
+_PLANNER_PIPELINES = (PIPELINE_FULL, PIPELINE_NO_CRITIC, PIPELINE_NO_RAG)
+_CRITIC_PIPELINES = (PIPELINE_FULL, PIPELINE_NO_PLANNER, PIPELINE_NO_RAG)
+
+
+def _usage_entry(record: Any) -> dict[str, Any]:
+    return {
+        "operation": record.operation, "model": record.model,
+        "prompt_tokens": int(record.prompt_tokens),
+        "completion_tokens": int(record.completion_tokens),
+        "latency_ms": int(record.latency_ms),
+        "retried": bool(record.retried), "ok": bool(record.ok),
+    }
 
 
 @dataclass
 class DecisionLLM:
+    """决策层对 ChatLLM 的包装：固定 temperature，并记录本轮调用账本。
+
+    recorder 可选：传入时从 LLMCallRecorder 增量读取 usage / 重试信息；
+    不传则 token 字段保持 0，行为与改动前一致。ChatLLM 协议签名不变。
+    """
+
     llm: ChatLLM
     calls: int = 0
+    latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    retries: int = 0
+    calls_log: list[dict[str, Any]] = field(default_factory=list)
+    recorder: Any = None
 
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         self.calls += 1
-        return self.llm.complete(
-            system_prompt, user_prompt, temperature=DECISION_TEMPERATURE
-        )
+        before = len(self.recorder.records) if self.recorder is not None else 0
+        started = time.monotonic()
+        try:
+            return self.llm.complete(
+                system_prompt, user_prompt, temperature=DECISION_TEMPERATURE
+            )
+        finally:
+            self.latency_ms += int((time.monotonic() - started) * 1000)
+            if self.recorder is not None:
+                for record in self.recorder.records[before:]:
+                    self.prompt_tokens += int(record.prompt_tokens)
+                    self.completion_tokens += int(record.completion_tokens)
+                    if record.retried:
+                        self.retries += 1
+                    self.calls_log.append(_usage_entry(record))
 
 
 @dataclass
@@ -98,6 +139,8 @@ class SectorDecision:
     rescued: list[str] = field(default_factory=list)
     drop_manifest: dict[str, str] = field(default_factory=dict)
     guard_mode: str = "manifest"   # manifest = 按剔除清单校验；legacy = 旧协议，照 kept_ids 执行
+    # 决策过程中 search_news 返回的检索片段（编号 n 从 1 起），用于日报引用与 trace 回放
+    retrieved: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -115,6 +158,17 @@ class SectorResult:
     rescued_ids: list[str] = field(default_factory=list)
     drop_manifest: dict[str, str] = field(default_factory=dict)
     guard_mode: str = "manifest"
+    # Phase 0 成本/延迟埋点：决策链路的 token、LLM 耗时、重试与端到端耗时
+    llm_latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    llm_retries: int = 0
+    llm_model: str | None = None
+    llm_call_log: list[dict[str, Any]] = field(default_factory=list)
+    e2e_latency_ms: int = 0
+    # Phase 3：检索片段与日报引用
+    retrieved: list[dict[str, Any]] = field(default_factory=list)
+    citations: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -122,6 +176,7 @@ class AgentReport:
     date: str
     sectors: list[SectorResult] = field(default_factory=list)
     digests: dict[str, str] = field(default_factory=dict)
+    citations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     pushed: bool = False
     trace: list[dict[str, Any]] = field(default_factory=list)
 
@@ -165,12 +220,15 @@ def _parse_agent_action(text: str) -> dict[str, Any] | None:
 
 
 def _plan_sector(
-    sector: str, candidates: list[dict[str, Any]], llm: ChatLLM
+    sector: str, candidates: list[dict[str, Any]], llm: ChatLLM, *, compact: bool = False
 ) -> dict[str, str] | None:
     payload = {"sector": sector, "titles": [item["title"] for item in candidates]}
     try:
         plan = _parse_model_object(
-            llm.complete(prompts.PLANNER_SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False))
+            llm.complete(
+                prompts.COMPACT_PLANNER_SYSTEM_PROMPT if compact else prompts.PLANNER_SYSTEM_PROMPT,
+                json.dumps(payload, ensure_ascii=False, separators=(',', ':') if compact else None),
+            )
         )
         if plan is None:
             raise ValueError("无效的计划")
@@ -190,7 +248,7 @@ def _plan_sector(
 
 
 def _review_selection(
-    sector: str, kept: list[dict[str, Any]], examples: list[str], llm: ChatLLM
+    sector: str, kept: list[dict[str, Any]], examples: list[str], llm: ChatLLM, *, compact: bool = False
 ) -> tuple[list[str], str]:
     payload = {
         "sector": sector,
@@ -199,7 +257,10 @@ def _review_selection(
     }
     try:
         review = _parse_model_object(
-            llm.complete(prompts.CRITIC_SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False))
+            llm.complete(
+                prompts.COMPACT_CRITIC_SYSTEM_PROMPT if compact else prompts.CRITIC_SYSTEM_PROMPT,
+                json.dumps(payload, ensure_ascii=False, separators=(',', ':') if compact else None),
+            )
         )
         if review is None or not isinstance(review.get("reason"), str):
             raise ValueError("无效的复核结果")
@@ -213,11 +274,11 @@ def _review_selection(
     return [item["id"] for item in kept if item["id"] in removed], review["reason"][:500]
 
 
-def _tool_docs() -> str:
+def _tool_docs(allowed_tools: tuple[str, ...] = EXECUTOR_ALLOWED_TOOLS) -> str:
     lines = []
     for spec in tool_specs():
         fn = spec["function"]
-        if fn["name"] in EXECUTOR_ALLOWED_TOOLS:
+        if fn["name"] in allowed_tools:
             lines.append(f"- {fn['name']}: {fn['description']}")
     return "\n".join(lines)
 
@@ -272,6 +333,95 @@ def guard_over_filtering(
     return ordered, rescued, effective, "manifest"
 
 
+_SNIPPET_FIELDS = ("title", "snippet", "link", "news_key", "publish_time", "sector", "source")
+
+
+def _normalize_snippet(hit: Any) -> dict[str, Any] | None:
+    if not isinstance(hit, dict):
+        return None
+    title = str(hit.get("title") or "").strip()
+    snippet = str(hit.get("snippet") or "").strip()
+    if not title and not snippet:
+        return None
+    return {field: str(hit.get(field) or "") for field in _SNIPPET_FIELDS}
+
+
+def _dedupe_snippets(hits: list[Any], seen: set[str]) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    for hit in hits:
+        snippet = _normalize_snippet(hit)
+        if snippet is None:
+            continue
+        key = snippet.get("news_key") or snippet.get("link") or snippet["title"]
+        if key in seen:
+            continue
+        seen.add(key)
+        collected.append(snippet)
+        if len(seen) >= MAX_RETRIEVAL_SNIPPETS:
+            break
+    return collected
+
+
+def _number_snippets(snippets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**snippet, "n": index} for index, snippet in enumerate(snippets, start=1)]
+
+
+def _auto_retrieve(sector: str, kept: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """决策阶段没调 search_news 时，用入选标题补检片段给日报做引用。
+
+    检索是本地只读操作，不耗 LLM；任何失败都退化为空列表，不影响日报生成。
+    """
+    from tools import search_news as search_news_tool
+    from tools.schemas import SearchNewsInput
+
+    snippets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in kept[:3]:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        try:
+            result = search_news_tool.search_news(
+                SearchNewsInput(query=title, sector=sector, limit=AUTO_RETRIEVE_PER_ITEM)
+            )
+        except Exception as exc:  # noqa: BLE001 - 检索是旁路
+            logger.warning("板块「%s」自动检索失败（%s）", sector, type(exc).__name__)
+            continue
+        if result.get("error"):
+            logger.warning("板块「%s」自动检索不可用：%s", sector, result["error"])
+            continue
+        snippets.extend(_dedupe_snippets(result.get("items", []), seen))
+        if len(snippets) >= MAX_RETRIEVAL_SNIPPETS:
+            break
+    return _number_snippets(snippets[:MAX_RETRIEVAL_SNIPPETS])
+
+
+def _digest_block(sector: str, text: str, citations: list[dict[str, Any]]) -> str:
+    block = f"<b>{escape(sector)}</b>\n{escape(text)}"
+    if citations:
+        lines = []
+        for citation in citations:
+            title = escape(str(citation.get("title", "")))
+            link = str(citation.get("link", ""))
+            ref = f"[{citation['index']}] {title}"
+            lines.append(f"{ref} {escape(link)}" if link else ref)
+        block += "\n来源：\n" + "\n".join(lines)
+    return block
+
+
+def _search_observation(items: list[dict[str, Any]]) -> str:
+    """仅压缩 Executor 上下文，不截断 JSON，不影响日报的原始片段。"""
+    lines = []
+    for item in items:
+        fields = {key: str(item.get(key) or '')[:size] for key, size in
+                  [('title', 96), ('snippet', 128), ('publish_time', 20), ('source', 32)]}
+        line = json.dumps(fields, ensure_ascii=False, separators=(',', ':'))
+        if sum(map(len, lines)) + len(lines) + len(line) > 600:
+            break
+        lines.append(line)
+    return '\n'.join(lines) or '[]'
+
+
 def decide_sector_news(
     sector: str,
     candidates: list[dict[str, Any]],
@@ -279,6 +429,8 @@ def decide_sector_news(
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS_PER_SECTOR,
     *,
     plan: dict[str, str] | None = None,
+    allowed_tools: tuple[str, ...] = EXECUTOR_ALLOWED_TOOLS,
+    compact: bool = False,
 ) -> SectorDecision:
     """Agent 决策循环：返回本板块的决策结果。
 
@@ -290,21 +442,32 @@ def decide_sector_news(
 
     tool_calls: list[ToolCallRecord] = []
     observations: list[str] = []
+    retrieved: list[dict[str, Any]] = []
+    seen_retrieved: set[str] = set()
+    options = {"compact": True} if compact else {}
     system = prompts.executor_system_prompt(
-        tool_docs=_tool_docs(), budget=max_tool_calls
+        tool_docs=_tool_docs(allowed_tools), budget=max_tool_calls, **options
     )
 
     base_user = prompts.executor_user_prompt(sector, candidates)
     if plan is not None:
         base_user += "\n\nPlanner 的参考建议（仍须遵守分类规则和工具预算）：\n"
         base_user += json.dumps(plan, ensure_ascii=False)
+    after_search = False
     for _round in range(max_tool_calls + 4):  # 预留几轮给 final 输出
         user = base_user
         if observations:
             user += "\n\n已获得的工具结果：\n" + "\n".join(observations)
 
         try:
+            log = llm.calls_log if isinstance(llm, DecisionLLM) else []
+            before = len(log)
             action = _parse_agent_action(llm.complete(system, user))
+            if after_search and before and len(log) == before + 1:
+                prev, curr = log[-2:]
+                if prev['ok'] and curr['ok'] and prev['prompt_tokens'] and curr['prompt_tokens']:
+                    curr['search_prompt_delta'] = curr['prompt_tokens'] - prev['prompt_tokens']
+            after_search = False
         except Exception as exc:
             raise AgentDecisionError(f"模型调用失败（{type(exc).__name__}）") from exc
         if action is None:
@@ -327,6 +490,7 @@ def decide_sector_news(
             return SectorDecision(
                 kept_ids=kept_ids, reason=reason, tool_calls=tool_calls,
                 rescued=rescued, drop_manifest=manifest, guard_mode=mode,
+                retrieved=_number_snippets(retrieved),
             )
 
         if action["action"] == "tool":
@@ -335,7 +499,7 @@ def decide_sector_news(
                 continue
             name = str(action.get("tool", ""))
             args = action.get("args") or {}
-            if name not in EXECUTOR_ALLOWED_TOOLS or not isinstance(args, dict):
+            if name not in allowed_tools or not isinstance(args, dict):
                 observations.append(f"（工具 {name!r} 不在白名单或参数非法，请重新选择）")
                 continue
             started = time.monotonic()
@@ -344,7 +508,14 @@ def decide_sector_news(
             tool_calls.append(
                 ToolCallRecord(tool=name, args=args, ok=not result.get("error"), latency_ms=latency_ms)
             )
-            observations.append(f"[{name}] {json.dumps(result, ensure_ascii=False)[:800]}")
+            if name == "search_news" and not result.get("error"):
+                retrieved.extend(_dedupe_snippets(result.get("items", []), seen_retrieved))
+            after_search = name == 'search_news' and not result.get('error')
+            if after_search and (compact or os.getenv('RAG_COMPACT_CONTEXT') == '1'):
+                observation = _search_observation(result.get('items', []))
+            else:
+                observation = json.dumps(result, ensure_ascii=False)[:800]
+            observations.append(f"[{name}] {observation}")
 
     raise AgentDecisionError(f"板块「{sector}」Agent 未能在预算内给出 final 动作")
 
@@ -366,6 +537,7 @@ def run_agent(
     pipeline: str = PIPELINE_FULL,
     candidates_by_sector: dict[str, list[dict[str, Any]]] | None = None,
     decisions_only: bool = False,
+    compact: bool = False,
 ) -> AgentReport:
     """先复核分类决策，再排序生成日报；仅对比运行记录用于评测的候选快照。
 
@@ -381,6 +553,9 @@ def run_agent(
     if pipeline not in PIPELINES:
         raise ValueError(f"未知的 pipeline「{pipeline}」，可选：{'、'.join(PIPELINES)}")
     use_llm = llm is not None and pipeline != PIPELINE_RULES
+    allowed_tools = (
+        EXECUTOR_ALLOWED_TOOLS_NO_RAG if pipeline == PIPELINE_NO_RAG else EXECUTOR_ALLOWED_TOOLS
+    )
 
     report = AgentReport(date=date)
     examples: dict[str, list[str]] = {}
@@ -392,8 +567,13 @@ def run_agent(
         except (OSError, ValueError) as exc:
             logger.warning("无法读取 bad case，Critic 将不使用历史样例（%s）", type(exc).__name__)
 
+    prompt_options = {"compact": True} if compact else {}
     for sector in sectors:
+        sector_started = time.monotonic()
         result = SectorResult(sector=sector)
+        rag_events: list[dict[str, Any]] = []
+        digest_usage: list[dict[str, Any]] = []
+        digest_latency_ms = None
 
         replayed = (candidates_by_sector or {}).get(sector)
         if replayed is not None:
@@ -433,15 +613,17 @@ def run_agent(
                 reason="消融：仅规则" if llm is not None else "未配置 LLM",
             )
         elif candidates and use_llm:
-            decision_llm = DecisionLLM(llm)
+            decision_llm = DecisionLLM(llm, recorder=getattr(llm, "recorder", None))
             if pipeline in _PLANNER_PIPELINES:
-                plan = _plan_sector(sector, candidates, decision_llm)
+                plan = _plan_sector(sector, candidates, decision_llm, **prompt_options)
             try:
-                decision = decide_sector_news(
-                    sector, candidates, decision_llm, max_tool_calls=max_tool_calls_per_sector,
-                    plan=plan,
-                )
+                with collect_searches(rag_events, 'executor'):
+                    decision = decide_sector_news(
+                        sector, candidates, decision_llm, max_tool_calls=max_tool_calls_per_sector,
+                        plan=plan, allowed_tools=allowed_tools, **prompt_options,
+                    )
                 result.tool_calls = decision.tool_calls
+                result.retrieved = decision.retrieved
                 result.agent_reason = decision.reason
                 result.rescued_ids = decision.rescued
                 result.drop_manifest = decision.drop_manifest
@@ -450,7 +632,8 @@ def run_agent(
                 result.kept = [c for c in candidates if c["id"] in kept_set]
                 if result.kept and pipeline in _CRITIC_PIPELINES:
                     critic_removed, critic_reason = _review_selection(
-                        sector, result.kept, examples.get(sector, []), decision_llm
+                        sector, result.kept, examples.get(sector, []), decision_llm,
+                        **prompt_options,
                     )
                     kept_set.difference_update(critic_removed)
                     result.kept = [c for c in result.kept if c["id"] in kept_set]
@@ -458,6 +641,12 @@ def run_agent(
             except AgentDecisionError as exc:
                 _rule_fallback(result, candidates, reason=str(exc))
             result.llm_calls = decision_llm.calls
+            result.llm_latency_ms = decision_llm.latency_ms
+            result.prompt_tokens = decision_llm.prompt_tokens
+            result.completion_tokens = decision_llm.completion_tokens
+            result.llm_retries = decision_llm.retries
+            result.llm_model = getattr(llm, "model", None)
+            result.llm_call_log = list(decision_llm.calls_log)
 
         snapshot = {}
         if compare and fresh.get("error"):
@@ -469,6 +658,7 @@ def run_agent(
                 "rules_selected": _rules_snapshot(sector, candidates),
             }
 
+        decision_e2e_latency_ms = int((time.monotonic() - sector_started) * 1000)
         dedupe_removed: list[str] = []
         if result.kept and not decisions_only:
             frame = pd.DataFrame(result.kept)
@@ -489,14 +679,32 @@ def run_agent(
                 analyzed.append(item)
             ranked = call_tool("rank_news", {"items": analyzed})
             result.kept = ranked.get("items", analyzed)[:10]
+            if pipeline == PIPELINE_NO_RAG:
+                snippets = []
+            else:
+                with collect_searches(rag_events, 'digest'):
+                    snippets = result.retrieved or _auto_retrieve(sector, result.kept)
+            result.retrieved = snippets
+            recorder = getattr(llm, "recorder", None)
+            before = len(recorder.records) if recorder is not None else 0
+            digest_started = time.monotonic()
             digest = call_tool(
                 "compose_digest",
-                {"sector": sector, "items": result.kept},
+                {"sector": sector, "items": result.kept, "snippets": snippets},
             )
+            digest_latency_ms = int((time.monotonic() - digest_started) * 1000)
+            if recorder is not None:
+                digest_usage = [_usage_entry(entry) for entry in recorder.records[before:]]
+            citations = digest.get("citations")
+            if isinstance(citations, list):
+                result.citations = [c for c in citations if isinstance(c, dict)]
             text = digest.get("digest")
             if not digest.get("error") and isinstance(text, str) and text.strip():
                 report.digests[sector] = text
+                if result.citations:
+                    report.citations[sector] = result.citations
 
+        result.e2e_latency_ms = int((time.monotonic() - sector_started) * 1000)
         report.sectors.append(result)
         report.trace.append(
             {
@@ -517,6 +725,22 @@ def run_agent(
                 "dedupe_removed": dedupe_removed,
                 "critic_reason": critic_reason,
                 "llm_calls": result.llm_calls,
+                "llm_latency_ms": result.llm_latency_ms,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "llm_retries": result.llm_retries,
+                "llm_model": result.llm_model,
+                "llm_call_log": result.llm_call_log,
+                "digest_llm_call_log": digest_usage,
+                "digest_latency_ms": digest_latency_ms,
+                "prompt_profile": "compact" if compact else "standard",
+                "decisions_only": decisions_only,
+                "decision_e2e_latency_ms": decision_e2e_latency_ms,
+                "e2e_latency_ms": result.e2e_latency_ms,
+                "retrieval": result.retrieved,
+                "rag_events": rag_events,
+                "citations": result.citations,
+                "digest": report.digests.get(sector, ""),
                 "tool_calls": [
                     {"tool": r.tool, "ok": r.ok, "latency_ms": r.latency_ms}
                     for r in result.tool_calls
@@ -527,7 +751,8 @@ def run_agent(
 
     if push and report.digests:
         content = "\n\n".join(
-            f"<b>{escape(sector)}</b>\n{escape(text)}" for sector, text in report.digests.items()
+            _digest_block(sector, text, report.citations.get(sector, []))
+            for sector, text in report.digests.items()
         )
         pushed = call_tool(
             "push_telegram",

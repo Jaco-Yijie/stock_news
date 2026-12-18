@@ -572,3 +572,316 @@ def test_blank_digest_is_not_pushed(mock_tools, monkeypatch):
     llm = FakeLLM([_final(["n0"])])
     report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="react-only", push=True)
     assert not report.digests and not report.pushed and "push" not in mock_tools
+
+
+# ---------- Phase 0：LLM token / 耗时 / 重试账本 ----------
+
+class MeteredLLM(FakeLLM):
+    """在每次 complete 成功返回后向 recorder 追加一条调用记录，模拟真实 verifier。"""
+
+    def __init__(self, outputs, *, retried_calls: frozenset[int] = frozenset()):
+        super().__init__(outputs)
+        from llm_provider import LLMCallRecorder
+
+        self.recorder = LLMCallRecorder()
+        self.model = "fake-model"
+        self.retried_calls = retried_calls
+        self._index = 0
+
+    def complete(self, system_prompt, user_prompt, temperature=None):
+        from llm_provider import LLMCallRecord
+
+        retried = self._index in self.retried_calls
+        self._index += 1
+        try:
+            output = super().complete(system_prompt, user_prompt, temperature)
+        except Exception as exc:
+            self.recorder.record(LLMCallRecord(
+                model=self.model, prompt_version="v-test", operation="complete",
+                latency_ms=7, prompt_tokens=0, completion_tokens=0,
+                attempts=2 if retried else 1, retried=retried, ok=False,
+                error=type(exc).__name__,
+            ))
+            raise
+        self.recorder.record(LLMCallRecord(
+            model=self.model, prompt_version="v-test", operation="complete",
+            latency_ms=7, prompt_tokens=10, completion_tokens=2,
+            attempts=2 if retried else 1, retried=retried, ok=True,
+        ))
+        return output
+
+
+def test_trace_records_llm_tokens_latency_model_and_call_log(mock_tools):
+    llm = MeteredLLM([
+        '{"focus": "新一代芯片", "tool_strategy": "按需查历史"}',
+        '{"action": "final", "kept_ids": ["n0"], "reason": "保留芯片新闻"}',
+        '{"remove_ids": [], "reason": "与板块相关"}',
+    ])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm)
+
+    result = report.sectors[0]
+    trace = report.trace[0]
+    assert result.llm_calls == 3
+    assert result.llm_latency_ms >= 0
+    assert result.prompt_tokens == 30
+    assert result.completion_tokens == 6
+    assert result.llm_retries == 0
+    assert trace["llm_calls"] == 3
+    assert trace["llm_latency_ms"] >= 0
+    assert trace["prompt_tokens"] == 30
+    assert trace["completion_tokens"] == 6
+    assert trace["llm_retries"] == 0
+    assert trace["llm_model"] == "fake-model"
+    assert trace["e2e_latency_ms"] >= 0
+    assert [r["prompt_tokens"] for r in trace["llm_call_log"]] == [10, 10, 10]
+    assert all(r["ok"] for r in trace["llm_call_log"])
+
+
+def test_compact_profile_and_digest_usage_trace_separates_stages(monkeypatch, mock_tools):
+    llm = MeteredLLM([
+        '{"focus":["芯片"],"tool_strategy":"按需检索"}',
+        '{"action":"final","kept_ids":["n0"]}',
+        '{"remove_ids":[],"reason":"相关"}',
+        '日报内容',
+    ])
+    original = graph.call_tool
+
+    def call(name, args):
+        if name == 'compose_digest':
+            return {'digest': llm.complete('日报提示', '日报内容')}
+        return original(name, args)
+
+    monkeypatch.setattr(graph, 'call_tool', call)
+    trace = run_agent(['半导体芯片'], '2026-11-16', llm, compact=True).trace[0]
+    assert trace['prompt_profile'] == 'compact'
+    assert len(trace['llm_call_log']) == 3
+    assert trace['digest_llm_call_log'][0]['model'] == 'fake-model'
+    assert trace['digest_llm_call_log'][0]['prompt_tokens'] == 10
+    assert trace['e2e_latency_ms'] >= trace['decision_e2e_latency_ms']
+    assert llm.calls[0][0] == prompts.COMPACT_PLANNER_SYSTEM_PROMPT
+    assert llm.calls[1][0].startswith(prompts.COMPACT_EXECUTOR_SYSTEM_PROMPT.split('@@')[0])
+    assert llm.calls[2][0] == prompts.COMPACT_CRITIC_SYSTEM_PROMPT
+    assert llm.temperatures == [0.0, 0.0, 0.0, None]
+
+
+def test_trace_counts_retried_llm_calls_and_survives_fallback(mock_tools):
+    llm = MeteredLLM(
+        ['{"focus": "芯片", "tool_strategy": "按需复核"}', TimeoutError("网络故障")],
+        retried_calls=frozenset({0}),
+    )
+    report = run_agent(["半导体芯片"], "2026-11-16", llm)
+
+    trace = report.trace[0]
+    assert trace["agent_fallback"] is True
+    assert trace["llm_calls"] == 2
+    # 失败调用也留痕，但 token 记 0；只有 Planner 那一次成功调用贡献 token
+    assert trace["prompt_tokens"] == 10
+    assert trace["completion_tokens"] == 2
+    assert trace["llm_retries"] == 1
+    assert [r["retried"] for r in trace["llm_call_log"]] == [True, False]
+    assert [r["ok"] for r in trace["llm_call_log"]] == [True, False]
+
+
+def test_trace_for_rules_pipeline_has_zero_llm_metrics(mock_tools):
+    report = run_agent(["半导体芯片"], "2026-11-16", llm=None, pipeline="rules")
+
+    trace = report.trace[0]
+    assert trace["llm_calls"] == 0
+    assert trace["prompt_tokens"] == 0
+    assert trace["completion_tokens"] == 0
+    assert trace["llm_latency_ms"] == 0
+    assert trace["llm_retries"] == 0
+    assert trace["llm_call_log"] == []
+    assert trace["llm_model"] is None
+    assert trace["e2e_latency_ms"] >= 0
+
+
+def test_decision_llm_accumulates_tokens_and_retries_from_recorder():
+    from llm_provider import LLMCallRecorder
+
+    recorder = LLMCallRecorder()
+    llm = MeteredLLM(
+        ['{"action": "final", "kept_ids": ["n0"]}'], retried_calls=frozenset({0})
+    )
+    llm.recorder = recorder
+    decision_llm = graph.DecisionLLM(llm, recorder=recorder)
+
+    decision_llm.complete("系统", "用户")
+
+    assert decision_llm.calls == 1
+    assert decision_llm.prompt_tokens == 10
+    assert decision_llm.completion_tokens == 2
+    assert decision_llm.retries == 1
+    assert len(decision_llm.calls_log) == 1
+
+
+# ---------- Phase 3：search_news 与日报引用 ----------
+
+def test_decide_search_news_results_are_collected(monkeypatch):
+    def fake_call(name, args):
+        assert name == "search_news"
+        return {"query": "芯片", "count": 1, "error": None, "items": [{
+            "title": "某公司发布新一代AI芯片", "snippet": "算力大幅提升",
+            "link": "http://a/1", "news_key": "http://a/1",
+            "publish_time": "2026-11-16 09:00", "sector": "半导体芯片",
+        }]}
+
+    monkeypatch.setattr(graph, "call_tool", fake_call)
+    llm = FakeLLM([
+        '{"action": "tool", "tool": "search_news", "args": {"query": "芯片"}}',
+        '{"action": "final", "kept_ids": ["n0"], "reason": "正文证实属于板块"}',
+    ])
+    decision = decide_sector_news("半导体芯片", CANDIDATES, llm)
+
+    assert decision.kept_ids == ["n0"]
+    assert len(decision.tool_calls) == 1 and decision.tool_calls[0].tool == "search_news"
+    assert len(decision.retrieved) == 1 and decision.retrieved[0]["n"] == 1
+    assert decision.retrieved[0]["title"] == "某公司发布新一代AI芯片"
+
+
+def test_run_agent_writes_retrieval_and_citations_to_trace_and_push(monkeypatch):
+    from tools import search_news as search_news_tool
+
+    class FakeRetriever:
+        def search(self, query, **kwargs):
+            return [{
+                "title": "某公司发布新一代AI芯片", "snippet": "算力大幅提升",
+                "link": "http://a/1", "news_key": "http://a/1",
+                "publish_time": "2026-11-16 09:00", "sector": "半导体芯片",
+                "source": "来源", "score": 0.02,
+            }]
+
+    search_news_tool.set_retriever(FakeRetriever())
+    state = {}
+
+    def fake_call(name, args):
+        if name == "fetch_sector_news":
+            return {"sector": args["sector"], "count": 1, "warnings": [], "error": None, "items": [
+                {"标题": "某公司发布新一代AI芯片", "新闻内容": "算力大幅提升",
+                 "发布时间": "2026-11-16 09:00", "原文链接": "http://a/1"},
+            ]}
+        if name == "filter_new_news":
+            return {"items": args["items"], "error": None}
+        if name == "analyze_sentiment":
+            return {"analysis": {}, "error": None}
+        if name == "rank_news":
+            return {"items": args["items"]}
+        if name == "compose_digest":
+            state["digest_args"] = args
+            return {"sector": args["sector"], "digest": "板块偏利好[1]。", "used_count": 1,
+                    "citations": [{"index": 1, "title": "某公司发布新一代AI芯片",
+                                   "link": "http://a/1", "news_key": "http://a/1",
+                                   "publish_time": "2026-11-16 09:00", "sector": "半导体芯片"}],
+                    "error": None}
+        if name == "push_telegram":
+            state["push"] = args
+            return {"ok": True, "error": None}
+        raise AssertionError(f"unexpected tool {name}")
+
+    monkeypatch.setattr(graph, "call_tool", fake_call)
+    llm = FakeLLM([
+        '{"focus": "AI芯片", "tool_strategy": "按需检索"}',
+        '{"action": "final", "kept_ids": ["n0"], "reason": "保留"}',
+        '{"remove_ids": [], "reason": "相关"}',
+    ])
+    try:
+        report = run_agent(["半导体芯片"], "2026-11-16", llm, push=True)
+    finally:
+        search_news_tool.set_retriever(None)
+
+    trace = report.trace[0]
+    assert len(trace["retrieval"]) == 1 and trace["retrieval"][0]["n"] == 1
+    assert trace["citations"][0]["index"] == 1
+    # decisions-only 重放没有日报；离线 CI 至少让含引用的 trace 真正经过门禁。
+    from agent.eval import evaluate_citations, gate_citation_metrics
+    checks = gate_citation_metrics(evaluate_citations(report.trace), min_precision=0.9)
+    assert checks[0]['status'] == 'pass'
+    assert state["digest_args"]["snippets"][0]["link"] == "http://a/1"
+    assert report.citations["半导体芯片"][0]["link"] == "http://a/1"
+    assert "来源" in state["push"]["content"] and "http://a/1" in state["push"]["content"]
+
+
+def test_executor_rag_trace_and_prompt_delta(monkeypatch):
+    from agent.metrics import summarize
+    from rag.embed import FakeEmbedder
+    from rag.retrieve import HybridRetriever
+    from rag.store import RagStore
+    from tools import search_news
+
+    llm = MeteredLLM([
+        '{"action":"tool","tool":"search_news","args":{"query":"芯片"}}',
+        '{"action":"final","kept_ids":["n0"]}',
+    ])
+    monkeypatch.setenv('RAG_COMPACT_CONTEXT', '1')
+    with RagStore(':memory:') as store:
+        emb = FakeEmbedder()
+        store.index_items([{'title': '芯片上市', 'link': 'https://a/1', 'content': '进展'}], emb)
+        monkeypatch.setattr(search_news, '_retriever', HybridRetriever(store, emb))
+        report = run_agent(['芯片'], '2026-12-15', llm, pipeline='react-only', decisions_only=True,
+                           candidates_by_sector={'芯片': [{'标题': '芯片'}]})
+    trace = report.trace[0]
+    assert trace['rag_events'][0]['source'] == 'executor'
+    assert trace['retrieval'][0]['link'] == 'https://a/1'
+    assert '芯片上市' in llm.calls[1][1] and 'https://a/1' not in llm.calls[1][1]
+    delta = summarize(report.trace, {})['rag']['search_prompt_delta']
+    assert delta['samples'] == 1 and delta['avg'] == 0
+
+
+# ---------- Phase 4：no-rag 消融 ----------
+
+def test_no_rag_pipeline_removes_search_news_from_tools_and_retrieval(monkeypatch):
+    class FakeRetriever:
+        def search(self, query, **kwargs):
+            return [{"title": "证据", "snippet": "片段", "link": "http://a/1",
+                     "news_key": "http://a/1", "publish_time": "", "sector": "半导体芯片"}]
+
+    from tools import search_news as search_news_tool
+
+    search_news_tool.set_retriever(FakeRetriever())
+    digest_args = {}
+
+    def fake_call(name, args):
+        if name == "fetch_sector_news":
+            return {"sector": args["sector"], "count": 1, "warnings": [], "error": None, "items": [
+                {"标题": "某公司发布新一代AI芯片", "新闻内容": "算力提升",
+                 "发布时间": "2026-11-16 09:00", "原文链接": "http://a/1"},
+            ]}
+        if name in ("filter_new_news", "rank_news"):
+            return {"items": args["items"], "error": None}
+        if name == "analyze_sentiment":
+            return {"analysis": {}, "error": None}
+        if name == "compose_digest":
+            digest_args.update(args)
+            return {"sector": args["sector"], "digest": "日报", "error": None, "citations": []}
+        if name == "search_news":
+            raise AssertionError("no-rag 档位不应调用 search_news")
+        raise AssertionError(f"unexpected tool {name}")
+
+    monkeypatch.setattr(graph, "call_tool", fake_call)
+    llm = FakeLLM([
+        '{"focus": "芯片", "tool_strategy": "按需"}',
+        '{"action": "final", "kept_ids": ["n0"], "reason": "保留"}',
+        '{"remove_ids": [], "reason": "相关"}',
+    ])
+    try:
+        report = run_agent(["半导体芯片"], "2026-11-16", llm, pipeline="no-rag")
+    finally:
+        search_news_tool.set_retriever(None)
+
+    assert len(llm.calls) == 3  # no-rag 仍保留 Planner / Executor / Critic
+    assert "- search_news:" not in llm.calls[1][0]  # 工具文档里没有 search_news
+    assert "classify_news" in llm.calls[1][0]
+    assert digest_args["snippets"] == []
+    assert report.trace[0]["retrieval"] == [] and report.trace[0]["citations"] == []
+
+
+def test_no_rag_rejects_search_news_action(monkeypatch):
+    monkeypatch.setattr(graph, "call_tool", lambda n, a: {})
+    llm = FakeLLM([
+        '{"action": "tool", "tool": "search_news", "args": {"query": "芯片"}}',
+        '{"action": "final", "kept_ids": ["n0"], "reason": "保留"}',
+    ])
+    decision = decide_sector_news(
+        "半导体芯片", CANDIDATES, llm, allowed_tools=graph.EXECUTOR_ALLOWED_TOOLS_NO_RAG
+    )
+    assert decision.tool_calls == [] and decision.kept_ids == ["n0"]

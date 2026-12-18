@@ -1,0 +1,9 @@
+{
+  "currency": "CNY",
+  "unit": "per_1k_tokens",
+  "note": "单价为元/千 token，默认值按公开刊例价估算，仅为基线量级参考；正式对外引用前请按供应商账单校准。",
+  "models": {
+    "doubao-seed-2-0-pro-260215": {"prompt": 0.0008, "completion": 0.002},
+    "deepseek-chat": {"prompt": 0.002, "completion": 0.008}
+  }
+}

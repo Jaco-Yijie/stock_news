@@ -230,8 +230,9 @@ def test_push_send_failure_returns_error(monkeypatch):
 
 # ---------- registry ----------
 
-def test_registry_has_eight_tools():
-    assert len(tools.TOOLS) == 8
+def test_registry_has_nine_tools():
+    assert len(tools.TOOLS) == 9
+    assert "search_news" in tools.TOOL_BY_NAME
     specs = tools.tool_specs()
     assert {s["function"]["name"] for s in specs} == set(tools.TOOL_BY_NAME)
     for s in specs:

@@ -606,3 +606,224 @@ def test_replay_gate_scores_fresh_predictions_not_frozen_ones():
     rows = ev.gate_replay_rows(gold, {("2026-12-01", "S"): record}, pipeline="full", require_agent=True)
     assert not ev.gate(rows, agent_min_f1=0.78)["ok"]
     assert not rows[0]["rules_kept"] and gold[0]["agent_kept"]
+
+
+# ---------- Phase 4：检索与引用评测 ----------
+
+class _FakeRetriever:
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.calls = []
+
+    def search(self, query, **kwargs):
+        self.calls.append({"query": query, **kwargs})
+        return self.mapping.get(query, [])
+
+
+def test_evaluate_retrieval_metrics_and_filters():
+    rows = [
+        {"id": "r1", "query": "q1", "sector": "半导体芯片", "expected_news_keys": ["k1"]},
+        {"id": "r2", "query": "q2", "sector": "创新药", "expected_news_keys": ["k2", "k3"]},
+        {"id": "r3", "query": "q3", "sector": "黄金", "expected_news_keys": ["k9"]},
+        {"id": "r4", "query": "", "sector": "黄金", "expected_news_keys": ["k9"]},
+        {"id": "r5", "query": "q5", "sector": "黄金", "expected_news_keys": []},
+    ]
+    retriever = _FakeRetriever({
+        "q1": [{"news_key": "k2"}, {"news_key": "k1"}],
+        "q2": [{"news_key": "k2"}],
+        "q3": [{"news_key": "kx"}],
+    })
+
+    result = ev.evaluate_retrieval(rows, retriever, k=5)
+
+    assert result["samples"] == 3 and result["skipped"] == 2
+    assert result["aggregate"]["recall_at_k"] == pytest.approx((1.0 + 0.5 + 0.0) / 3)
+    assert result["aggregate"]["mrr"] == pytest.approx((1 / 2 + 1.0 + 0.0) / 3)
+    assert result["aggregate"]["hit_rate"] == pytest.approx(2 / 3)
+    assert result["by_sector"]["创新药"]["recall_at_k"] == pytest.approx(0.5)
+    # sector 与 limit 被透传给检索器
+    assert retriever.calls[0] == {"query": "q1", "sector": "半导体芯片", "limit": 5}
+
+
+def test_render_retrieval_and_empty_result():
+    result = ev.evaluate_retrieval([], _FakeRetriever({}))
+    assert result["samples"] == 0 and result["aggregate"]["recall_at_k"] is None
+    text = ev.render_retrieval(result)
+    assert "Recall@5" in text and "—" in text
+
+
+def test_evaluate_citations_checks_markers_against_retrieval():
+    snippets = [
+        {"title": "A", "link": "http://a", "news_key": "http://a"},
+        {"title": "B", "link": "http://b", "news_key": "http://b"},
+    ]
+    trace = {
+        ("2026-12-15", "半导体芯片"): {
+            "digest": "结论[1]，另一个[2]，乱标[9]。",
+            "retrieval": snippets,
+            "citations": [
+                {"index": 1, "link": "http://a", "news_key": "http://a"},
+                {"index": 2, "link": "http://wrong", "news_key": "http://b"},
+            ],
+        },
+        ("2026-12-15", "黄金"): {"digest": "", "retrieval": [], "citations": []},
+    }
+    result = ev.evaluate_citations(trace)
+    assert result["sectors"] == 1
+    assert result["markers"] == 3 and result["valid_markers"] == 2
+    assert result["citation_precision"] == pytest.approx(2 / 3)
+    assert result["citations"] == 2 and result["grounded_citations"] == 1
+    assert "引用正确率" in ev.render_citations(result)
+
+
+def test_gate_retrieval_and_citation_metrics():
+    report = ev.evaluate_retrieval(
+        [{"query": "q", "sector": "", "expected_news_keys": ["k"]}],
+        _FakeRetriever({"q": [{"news_key": "k"}]}),
+    )
+    checks = ev.gate_retrieval_metrics(report, min_recall=0.7, min_samples=50)
+    statuses = {c["check"]: c["status"] for c in checks}
+    assert statuses == {"retrieval_samples": "fail", "retrieval_recall@5": "pass"}
+
+    empty = ev.evaluate_retrieval([], _FakeRetriever({}))
+    assert ev.gate_retrieval_metrics(empty, min_recall=0.7)[0]["status"] == "fail"
+
+
+def _cited_trace():
+    return {
+        "date": "2026-12-15", "sector": "S", "pipeline": "full", "digest": "结论[1]。再引用[1]。",
+        "retrieval": [{"n": 1, "snippet": "支持材料", "link": "https://example.invalid/1", "news_key": "k1"}],
+        "citations": [{"index": 1, "link": "https://example.invalid/1", "news_key": "k1"}],
+    }
+
+
+@pytest.mark.parametrize("mutation", ["none", "missing_table", "bad_index", "blank_link", "wrong_link",
+                                      "wrong_key", "bool_index", "duplicate", "orphan", "uncited_sector"])
+def test_citation_gate_fails_closed_on_missing_or_inconsistent_evidence(mutation):
+    record = _cited_trace()
+    records = [record]
+    if mutation == "none":
+        records = [{"digest": "", "retrieval": [], "citations": []}]
+    elif mutation == "missing_table":
+        record["citations"] = []
+    elif mutation == "bad_index":
+        record["digest"] += "无对应来源[9]。"
+    elif mutation == "blank_link":
+        record["retrieval"][0]["link"] = record["citations"][0]["link"] = " "
+    elif mutation == "wrong_link":
+        record["citations"][0]["link"] += "/wrong"
+    elif mutation == "wrong_key":
+        record["citations"][0]["news_key"] = "wrong"
+    elif mutation == "bool_index":
+        record["citations"][0]["index"] = True
+    elif mutation == "duplicate":
+        record["citations"].append(record["citations"][0].copy())
+    elif mutation == "orphan":
+        record["retrieval"].append({**record["retrieval"][0], "n": 2})
+        record["citations"].append({**record["citations"][0], "index": 2})
+    else:
+        records.append({"digest": "另一板块未引用。"})
+    checks = ev.gate_citation_metrics(ev.evaluate_citations(records), min_precision=1.0)
+    assert "fail" in {check["status"] for check in checks}
+
+
+def test_citation_gate_accepts_repeated_marker_with_one_source_entry():
+    result = ev.evaluate_citations([_cited_trace()])
+    assert result["markers"] == result["valid_markers"] == 2
+    assert result["citations"] == result["grounded_citations"] == 1
+    assert {check["status"] for check in ev.gate_citation_metrics(result, min_precision=1.0)} == {"pass"}
+
+
+def test_citation_gate_cli_cannot_pass_a_decisions_only_trace(monkeypatch, tmp_path):
+    url = "https://example.invalid/1"
+    trace = _trace_record("S", [url], [url]) | {"replay": True, "rules_selected": [{"link": url}]}
+    trace_path = ev.save_gold([trace], tmp_path / "decisions.jsonl")
+    gold_path = ev.save_gold([{"sector": "S", "link": url, "gold": "keep"}], tmp_path / "gold.jsonl")
+    monkeypatch.setattr("sys.argv", ["eval", "gate", "--gold", str(gold_path), "--trace", str(trace_path),
+                                     "--min-citation-precision", "0.9"])
+    assert ev.main() == 1
+
+
+def test_offline_citation_smoke_cli_generates_fresh_citations_and_audit(monkeypatch, tmp_path):
+    from urllib.request import OpenerDirector
+
+    def no_network(*args, **kwargs):
+        pytest.fail("离线引用门禁尝试访问网络")
+
+    monkeypatch.setattr(OpenerDirector, "open", no_network)
+    monkeypatch.setattr("socket.getaddrinfo", no_network)
+    monkeypatch.setenv("RAG_EMBEDDER", "bge-m3")
+    monkeypatch.setenv("RAG_RERANKER", "bge")
+    trace_path = tmp_path / "smoke.jsonl"
+    monkeypatch.setattr("sys.argv", ["eval", "citation-smoke", "--trace-out", str(trace_path)])
+    assert ev.main() == 0
+    result = ev.evaluate_citations(ev.load_trace([trace_path]))
+    assert result["sectors"] == 2
+    assert result["markers"] == result["grounded_citations"] == 4
+
+    audit_path = tmp_path / "audit.jsonl"
+    monkeypatch.setattr("sys.argv", ["eval", "citation-audit", "--trace", str(trace_path), "--out", str(audit_path),
+                                     "--limit", "1", "--seed", "123"])
+    assert ev.main() == 0
+    row, = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert row["digest"][row["marker_offset"]:].startswith(f"[{row['index']}]")
+    assert row["retrieved_snippet"]["link"] == row["citation_entries"][0]["link"]
+    assert row["retrieved_snippet"]["snippet"] and row["human_verdict"] == row["human_note"] == ""
+    first = audit_path.read_text(encoding="utf-8")
+    assert ev.main() == 0
+    assert audit_path.read_text(encoding="utf-8") == first
+
+
+def test_offline_citation_smoke_cli_fails_if_production_extractor_loses_citations(monkeypatch):
+    import digest
+
+    monkeypatch.setattr(digest, "extract_citations", lambda *_: [])
+    monkeypatch.setattr("sys.argv", ["eval", "citation-smoke"])
+    assert ev.main() == 1
+
+
+def test_offline_citation_smoke_cli_fails_if_corpus_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr("sys.argv", ["eval", "citation-smoke", "--candidates", str(tmp_path / "missing.jsonl")])
+    with pytest.raises(SystemExit) as exc:
+        ev.main()
+    assert exc.value.code == 1
+
+
+def test_retrieval_eval_dataset_shape_and_keys_exist():
+    rows = ev.load_retrieval_eval()
+    assert 50 <= len(rows) <= 100
+    from rag.chunk import normalize_news_key
+
+    known_keys = set()
+    with open(ev.DEFAULT_RETRIEVAL_CANDIDATES, encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                row = json.loads(line)
+                known_keys.add(normalize_news_key(row.get("link"), row.get("title")))
+    for row in rows:
+        assert row["query"] and row["sector"]
+        assert row["expected_news_keys"]
+        assert set(row["expected_news_keys"]) <= known_keys
+
+
+def test_natural_retrieval_eval_labels_match_snapshot_and_are_not_title_copies():
+    from rag.chunk import normalize_news_key
+
+    rows = ev.load_retrieval_eval(ev.DATA_DIR / "retrieval_eval_natural.jsonl")
+    snapshot = {row["id"]: row for row in ev.load_retrieval_eval(ev.DEFAULT_RETRIEVAL_CANDIDATES)}
+    assert len(rows) >= 11 and len({row["id"] for row in rows}) == len(rows)
+    for row in rows:
+        sources = [snapshot[source] for source in row["source_ids"]]
+        assert sources and row["query"].strip() and row["note"].strip()
+        assert set(row["expected_news_keys"]) == {
+            normalize_news_key(source["link"], source["title"]) for source in sources
+        }
+        assert all(source["sector"] == row["sector"] and source["title"] != row["query"]
+                   for source in sources)
+
+
+def test_retrieval_eval_with_fake_embedder_meets_gate():
+    rows = ev.load_retrieval_eval()
+    retriever = ev.build_retrieval_retriever(embedder_name="fake")
+    result = ev.evaluate_retrieval(rows, retriever)
+    assert result["aggregate"]["recall_at_k"] >= 0.7

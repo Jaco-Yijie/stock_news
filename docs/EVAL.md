@@ -439,3 +439,185 @@ gold 集已被用于 §9 的选型和本节的验证，同一批 295 条已经�
 - 做规则层噪声过滤，用**留出法**（一半设计规则、一半只用于报告）避免对着 gold 集凑规则
 - 增加多日采样，观察指标随时间的稳定性；每轮评测都在同日重跑基线
 - 补人工双标与一致性检验
+
+## 13. 成本与延迟基线（Phase 0，2026-12-18）
+
+从本节起，每次 LLM 调用都在传输层记录一条 `LLMCallRecord`（model、prompt_version、耗时、prompt/completion token、尝试次数、是否重试、成功与否），由 `DecisionLLM` 归集到板块级 trace 字段：`llm_calls` / `llm_latency_ms` / `prompt_tokens` / `completion_tokens` / `llm_retries` / `llm_model` / `llm_call_log` / `e2e_latency_ms`。
+
+### 13.1 基线采集
+
+环境：`doubao-seed-2-0-pro-260215`，决策链 `temperature=0`，固定快照 295 条、8 个板块：
+
+```bash
+python -m agent.run_agent --replay data/gold_candidates.jsonl --pipeline full \
+    --compare --decisions-only --date 2026-12-15 --trace-out /tmp/phase0_trace.jsonl
+python -m agent.metrics --trace /tmp/phase0_trace.jsonl --pipeline full
+```
+
+口径说明：
+
+- 这是**决策链路**（Planner + ReAct + Critic）的基线；`--decisions-only` 不生成日报，因此不含 `compose_digest` 等后续调用。
+- 价格取 `data/model_prices.json`（元/千 token）。文件中的单价是占位参考值，正式对外引用前需按供应商账单校准。
+- 单次运行；厂商侧存在运行间漂移（§10.3），延迟尤其受网络波动影响，引用时保留量级即可。
+
+### 13.2 实测基线（2026-12-18 单次运行）
+
+| 指标 | 实测 |
+|---|---:|
+| 板块记录 | 8 |
+| LLM 调用 | 24（每板块 3 次：Planner + ReAct final + Critic） |
+| Prompt token 合计 | 44,925 |
+| Completion token 合计 | 32,012 |
+| 单次调用 Prompt token（平均 / 中位） | 1,871.9 / 1,050.0 |
+| 单次调用 Completion token（平均 / 中位） | 1,333.8 / 901.5 |
+| LLM 调用耗时（平均 / P50 / P95，ms） | 23,739 / 17,484 / 47,503 |
+| 重试率 | 4.17%（1 / 24 次） |
+| 合计成本（CNY） | 0.1000 |
+| 单次 LLM 调用平均成本（CNY） | 0.004165 |
+| 单板块平均成本（CNY） | 0.0125 |
+| 端到端（平均 / P50 / P95，ms） | 71,226 / 70,532 / 89,770 |
+| 工具调用耗时 | 本次无工具调用（0 次） |
+
+读法：
+
+- 24 次调用正好是 8 板块 ×（1 Planner + 1 ReAct final + 1 Critic），本轮执行器没有调工具，耗时几乎全部来自 LLM（端到端与 LLM 耗时只差几毫秒）。
+- Completion token 总量约为 Prompt 的 71%，单次调用中位 901.5 token；模型返回里包含推理 token，是当前成本与延迟的主要来源（按价格表，completion 单价是 prompt 的 2.5 倍）。后续优化优先看输出长度与调用轮数。
+- Prompt token 平均（1,871.9）远高于中位（1,050.0），说明少数大板块的长提示词拉高了均值。
+- 单板块端到端 P50 约 70.5 秒；这是 `--decisions-only` 口径，不含日报生成（`compose_digest`）与情绪分析，真实日报耗时会更高，须在后续阶段另行采集。
+- 价格按 `data/model_prices.json` 的占位单价计算，只用于量级对比；按账单校准后需重算成本列。
+
+## 14. 检索与引用评测（Phase 4，2026-12-18）
+
+### 14.1 指标定义
+
+- **Recall@5**：一条查询的期望命中主键中，出现在 top 5 的比例；多主键标注按比例计分，平均到全部查询。
+- **MRR**：首个命中的倒数排名（1/rank），未命中记 0。
+- **命中率**：top 5 内至少命中一个期望主键的查询比例。
+- **引用正确率（规则）**：日报中的 `[n]` 编号都落在本次 `retrieval` 片段范围内且片段有链接的比例。
+- **溯源率**：`citations` 条目的 link 与对应编号片段一致的比例。
+- 主键为归一化链接（`rag.chunk.normalize_news_key`），无链接时退回标题哈希。
+
+### 14.2 评测集
+
+`data/retrieval_eval.jsonl`，64 条（8 个板块 × 8 条）。查询由当日 gold 集里标为 keep 的新闻标题截取，`expected_news_keys` 为该新闻的归一化链接。样本构造方式写明如下局限：
+
+- 查询与期望新闻同源（从标题截取），偏容易，Recall 会偏乐观；不等于真实用户提问的分布。
+- 规模 64 条，仅略高于计划下限 50；按板块拆解后每板块 8 条，单条波动就会明显改变分板块数字。
+- 只用当日快照建索引，不覆盖跨日/跨板块的检索场景。
+
+### 14.3 检索实测（2026-12-18）
+
+64 条查询；BGE 两组使用同一份 294 篇去重新闻的 SQLite 索引。三组均使用 FTS5 trigram 与 RRF。
+
+| 嵌入 / 重排 | Recall@5 | MRR@5 | 命中率 |
+|---|---:|---:|---:|
+| Fake hash / identity（CI 冒烟） | 0.969 | 0.927 | 0.969 |
+| BGE-M3 / identity | 0.984 | 0.951 | 0.984 |
+| BGE-M3 / BGE reranker-base | 0.984 | 0.909 | 0.984 |
+
+重排器原先优先取截断正文，可能丢失标题，实测 Recall@5 / MRR@5 为 0.891 / 0.596。改为优先使用含标题的完整块、否则拼接标题与摘要后，Recall@5 回到 0.984，但 MRR@5 仍低于不重排。因此当前保留 identity 默认配置，不把这组标题同源查询的结果外推到自然语言查询。
+
+本机使用 `sentence-transformers==6.3.0`、`torch==2.16.0`，模型缓存就绪后可离线复现：
+
+```bash
+HF_HOME="$PWD/.hf_cache" HF_HUB_OFFLINE=1 RAG_RERANKER=bge \
+  python -m agent.eval retrieval --index data/rag_index.sqlite3 --embedder bge-m3
+```
+
+将 `RAG_RERANKER` 改为 `identity` 即可复跑不重排组。
+
+### 14.4 引用评测与 no-rag 消融
+
+- 规则口径：`agent.eval.evaluate_citations` 统计 `[n]` 是否来自本次检索片段、`citations` 的 link 是否与片段一致；"引用是否真正支持结论"需 LLM 判定或人工抽检，本自动化口径未覆盖。
+- `no-rag` 保留 Planner、Executor、Critic，但关闭 Executor 的 `search_news` 权限和日报的自动补检。消融运行命令与 `full` 一致，把 `--pipeline` 换成 `no-rag`。要评测引用，重放时不要加 `--decisions-only`。
+
+真实 LLM 单次重放（`doubao-seed-2-0-pro-260215`、同批 295 条候选 / 8 个板块、未推送）：
+
+| 档位 | Precision | Recall | F1 | TP / FP / FN / TN |
+|---|---:|---:|---:|---:|
+| `full`（BGE-M3 / identity） | 0.9471 | 0.9657 | 0.9563 | 197 / 11 / 7 / 80 |
+| `no-rag` | 0.9289 | 0.9608 | 0.9446 | 196 / 15 / 8 / 76 |
+
+两组均无规则兜底，每板块各三次决策 LLM 调用。`full` 的 F1 高 1.17 个百分点，但此次 Executor 没有实际调用 `search_news`，检索只发生在日报生成阶段，不能把分类差值归因于检索。日报自动补检共提供 40 条片段，正文的 33 个引用标记均可解析到有效来源，31 条结构化引用均与检索链接匹配；`no-rag` 无引用。这些是结构检查，不验证引用是否支持对应结论。
+
+## 15. Phase 5：检索耗时与缓存对照（2026-12-18）
+
+### 15.1 复现与指标
+
+```bash
+HF_HOME="$PWD/.hf_cache" HF_HUB_OFFLINE=1 RAG_RERANKER=identity \
+  python -m agent.bench_rag --index data/rag_index.sqlite3
+```
+
+采用 §14 的 294 篇本地索引、BGE-M3、identity。近重复组对每个标题查询添加“请问…？”外壳，沿用原期望主键。先禁用缓存完整预热两组输入以减少首次加载与设备编译的影响；再测两组无缓存基准。每种缓存模式分别创建空缓存，按原查询、原样重放、近重复顺序执行，使用固定默认容量 256、TTL 300 秒、阈值 0.97。每行 64 条，单轮顺序测量；冷指结果缓存为空，不含模型冷启动。耗时从检索器入口到返回（含缓存校验），不含 Agent、工具装配或 LLM。Top 5 变化指与同种输入无缓存组相比，块 ID 或顺序不同的查询数。
+
+| 输入 | 缓存 | L1 / L2 命中数 | P50 ms | P95 ms | Recall@5 | MRR@5 | Top 5 变化 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 原始 | 关闭 | — | 24.055 | 30.505 | 0.9844 | 0.9505 | — |
+| 原始 | L1 冷 | 0 / 0 | 26.335 | 60.767 | 0.9844 | 0.9505 | 0 |
+| 原样重放 | L1 热 | 64 / 0 | 0.009 | 0.029 | 0.9844 | 0.9505 | 0 |
+| 原始 | 两级冷 | 0 / 0 | 24.239 | 30.154 | 0.9844 | 0.9505 | 0 |
+| 原样重放 | 两级热 | 64 / 0 | 0.010 | 0.019 | 0.9844 | 0.9505 | 0 |
+| 近重复 | 关闭 | — | 25.313 | 30.305 | 0.9844 | 0.8815 | — |
+| 近重复 | L1 | 0 / 0 | 23.536 | 26.792 | 0.9844 | 0.8815 | 0 |
+| 近重复 | 两级 | 0 / 20 | 23.576 | 29.466 | 0.9844 | 0.8932 | 11 |
+
+无缓存原查询各环节平均耗时：嵌入 20.643 ms、向量扫描 4.562 ms、关键词 0.457 ms、RRF 0.021 ms、identity 重排 <0.001 ms。L1 命中跳过嵌入；L2 仍须计算嵌入，仅容许礼貌前缀和问号变化后主体相同且余弦过阈值的查询复用。近重复下 L2 命中 31.25%，但平均延迟 25.722 ms 对比无缓存 25.573 ms，没有稳定收益。排序变化不等于误命中，也不能据此证明语义等价。保留 L1 默认，L2 仅供实验。L1 冷组 P95 偏高，单轮不足以将尾延迟变化归因于缓存。重复重放是人为设计，不代表线上流量。
+
+### 15.2 Agent 报告与检索上下文对照
+
+`python -m agent.metrics --trace <trace路径> --pipeline full` 按 `rag_events.source` 拆分 executor 和 digest。失败单列；命中率分母只含启用缓存的成功检索，未执行的阶段不补零。`search_prompt_delta` 是成功调用 search_news 前后相邻 Executor 请求的实际输入 token 差值（均有 usage 时），不等于多一轮模型调用的总成本；无样本显示为缺失。`RAG_COMPACT_CONTEXT=1` 仅压缩 Executor 观察，不修改溯源数据。
+
+§13 是纯决策基线，未发生工具调用，不能据此估算检索观察的 token。针对创新药板块，用相同候选提示、相同查询和一份真实本地检索结果（5 条）调用同一豆包模型三次，仅替换观察文本：不加观察 **3,948** 输入 token；加原格式 **4,412**（+464）；加紧凑格式 **4,230**（+282）。此样本减少了 **182** 输入 token，即观察增量减少 39.2%；紧凑格式也会保留更少的字段/片段，不代表质量等价。这是受控输入用量对照，不是自然工具调用频率或端到端时延的估计。
+
+```bash
+HF_HOME="$PWD/.hf_cache" HF_HUB_OFFLINE=1 RAG_EMBEDDER=bge-m3 RAG_RERANKER=identity \
+  python -m agent.bench_search_tokens --sector 创新药 --query '创新药 临床 受理'
+```
+
+同一 64 条原查询另用 BGE reranker-base 复测：无缓存总耗时 P50/P95 110.005/155.266 ms，其中重排 80.584/102.459 ms；Recall@5 同为 0.9844，MRR 从 identity 的 0.9505 降至 0.9089。不同轮次的本地时延仅作量级对比；继续默认 identity。
+
+### 15.3 Phase 4 补验：自然查询、创新药与引用
+
+- [自然语言查询子集](../data/retrieval_eval_natural.jsonl) 11 条，按快照正文标注，涉及贷款与销售额、临床受理与获批等易混淆的金融边界。Fake 的 Recall@5 / MRR / 命中率为 **0.758 / 0.727 / 0.818**；本地 BGE-M3 + identity 为 **0.939 / 0.864 / 1.000**。Fake 子集单列回归下限 0.60。这仍是同一快照的小样本，不是跨日或线上表现。
+- §14 的 37 条创新药候选，`full` 的精确率 / 召回率 / F1 为 **0.9355 / 1.0000 / 0.9667**（29 TP、2 FP、0 FN），`no-rag` 为 **0.9310 / 0.9310 / 0.9310**（27 TP、2 FP、2 FN）。追加一次 `no-rag` 创新药重放为 **0.9643 / 0.9310 / 0.9474**。历史 `full` 决策阶段没实际调用检索，因此不能把差值归因于 RAG，也不能把旧版较低的创新药 F1 与这次差值直接相减。
+- `python -m agent.eval citation-smoke` 在常规 CI 执行，真实本地检索、日报组装与引用提取，仅模型回复脚本化。这次 **4/4 编号有效、4/4 来源匹配**；缺日报/编号/来源不再静默跳过。真实 Agent CI 仍只测决策，不产生额外日报调用。
+- 对 §14 的旧 `full` 日报，按 `(date, sector)` 排序、中文句末标点分句，并以 seed `20261218` 从 21 个带编号句随机抽 8 个；助手仅据被引正文对照，多条引用按联合证据。**4 句完全支持、4 句部分支持、0 句完全不支持**，非人工评审。问题包括关键数字只在标题、商业化推断正文未给出，以及把前一日 ETF 变动写作“今日”。可以用 `python -m agent.eval citation-audit --trace TRACE.jsonl --out AUDIT.jsonl --limit 8 --seed 20261218` 另行导出按标记抽样的证据给人工审阅，结构门禁通过不等于语义忠实。
+
+## 16. Phase 5：真实 LLM 成本、时延与质量对照
+
+快照与 §13 相同（2026-12-15，295 条、8 板块），模型为 `doubao-seed-2-0-pro-260215`，决策温度 0。默认与 `--compact` 均用 `full`，另测 `no-planner --compact` 作为少一次模型调用的消融。三个决策组都不生成日报、不推送；完整日报另以标准档重放。每组一轮，组间执行有重叠；服务排队和推理 token 波动都会影响时延，8 个样本的 P95 只能作探索性观察。预测必须由本次 trace 覆盖，实际门槛为 F1 ≥ 0.90 且相对标准复测下降不超过 0.01。成本按参考价格计算，不是供应商账单。
+
+已加载模型配置后可复现（使用新临时目录，避免 CLI 追加旧 trace）：
+
+```bash
+runs=$(mktemp -d)
+export RAG_EMBEDDER=bge-m3 RAG_RERANKER=identity RAG_CACHE_MODE=exact RAG_COMPACT_CONTEXT=0
+# 已有本地 BGE 权重时可设 HF_HOME / HF_HUB_OFFLINE=1
+python -m agent.run_agent --replay data/gold_candidates.jsonl --compare --date 2026-12-15 \
+    --pipeline full --decisions-only --trace-out "$runs/base.jsonl"
+python -m agent.run_agent --replay data/gold_candidates.jsonl --compare --date 2026-12-15 \
+    --pipeline full --compact --decisions-only --trace-out "$runs/compact.jsonl"
+python -m agent.run_agent --replay data/gold_candidates.jsonl --compare --date 2026-12-15 \
+    --pipeline no-planner --compact --decisions-only --trace-out "$runs/skip-planner.jsonl"
+python -m agent.compare_runs --baseline "$runs/base.jsonl" --trial "$runs/compact.jsonl"
+python -m agent.compare_runs --baseline "$runs/base.jsonl" --trial "$runs/skip-planner.jsonl"
+python -m agent.run_agent --replay data/gold_candidates.jsonl --compare --date 2026-12-15 \
+    --pipeline full --dry-run --trace-out "$runs/digest.jsonl"
+python -m agent.metrics --trace "$runs/digest.jsonl"
+```
+
+标准纯决策复测：24 次调用，输入 45,874、输出 32,142、总计 78,016 token；参考费用 ¥0.1010（每板块均值 ¥0.0126），单板块 P50/P95 为 71.389/93.156 秒。F1 为 0.9432（P=0.9502、R=0.9363，191 TP、10 FP、13 FN、81 TN），与历史 §14 的 0.9563 差 1.31 个百分点，再次表明不能只和历史单次结果比。此次没有规则兜底，也没有主动工具调用；创新药 F1 为 0.9310，同期 `no-rag` 单板块试跑反而为 0.9474，仍没有证据把差异归因于检索。
+
+| 纯决策档位 | 调用 | 输入 / 输出 token | 参考费用（8 板块） | 单板块 P50 / P95 | Precision / Recall / F1 | 回归门禁 |
+|---|---:|---:|---:|---:|---:|---|
+| 标准 `full` | 24 | 45,874 / 32,142 | ¥0.1010 | 71.39 / 93.16 s | 0.9502 / 0.9363 / 0.9432 | 基线通过 |
+| `full --compact` | 24 | 40,635 / 26,539 | ¥0.0856 | 57.94 / 85.83 s | 0.8722 / 0.9706 / 0.9188 | **失败**：F1 −2.44 pp |
+
+精简档输入 −11.4%、输出 −17.4%、总 token −13.9%、参考费用 −15.2%；单轮单板块 P50/P95 降 18.8%/7.9%。两档均无模型调用失败、规则兜底或自然 `search_news`。精简档虽多保留 7 个真正例，误保留从 10 增至 29；逐条配对 10 条改对、22 条改错（McNemar 校正 p≈0.052，不能将单轮结果泛化）。不以质量换成本，不更改默认提示、Planner 或 Critic。
+
+**未完整的试验**：`no-planner --compact` 四个板块规则兜底、另有一处 Critic 调用失败，缺 147 条有效决策，不能用低 token/延迟宣称消融收益。完整标准日报只成功生成 5/8 板块；另外三组决策兜底、日报生成失败。补做一次小请求确认豆包返回 HTTP 403 `AccountOverdueError`，停止重复请求，不能把失败/零 token 算成节省。恢复额度后须用新 trace 重跑去 Planner 和完整日报，不混用缺失运行。
+
+成功的五板块（日报重放不含实时抓取、推送）：决策 15 次、49,038 token、参考 ¥0.0628；生成 5 次、15,686 token、参考 ¥0.0195；合计 **64,724 token / 参考 ¥0.0822**（每成功板块约 ¥0.0164），非完整日成本。这五板块端到端 P50/P95 为 97.89/118.20 s，生成工具 P50/P95 为 17.83/27.90 s；可见的引用标记 23/23、来源 21/21 结构正确。日报试验共 24 次自动补检、零命中（一次性查询的这批流量）；既不能用它代表线上命中率，也不能把热缓存合成实验 100% 套到日报日成本。
+
+**可用于简历（已验证）**：为股票新闻 Agent 实现混合检索、来源引用、成本时延埋点与离线 CI 门禁；BGE-M3 在 64 条标题查询 Recall@5 98.44%，11 条自然查询子集 93.94%。在 64 条完全重复查询的热缓存对照中，检索 P95 从 30.505 ms 降至 0.029 ms，Top 5 完全一致；通过 295 条真实模型重放发现精简提示节省约 14% token 但分类 F1 未过质量门禁，因此保留标准档。不要将该缓存提速写成线上整链路提速。

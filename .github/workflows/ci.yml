@@ -30,3 +30,17 @@ jobs:
           python -m agent.eval gate --gold data/gold_set.jsonl \
             --trace "$RUNNER_TEMP/rules.jsonl" --pipeline rules \
             --min-rules-f1 0.80 --min-samples 295
+
+      - name: Offline digest citation smoke gate (scripted model)
+        run: python -m agent.eval citation-smoke
+
+      - name: Retrieval regression gates with fake embedder
+        env:
+          RAG_RERANKER: identity
+          RAG_CACHE_MODE: 'off'
+        run: |
+          python -m agent.eval gate --min-recall-at-5 0.70 --min-retrieval-samples 50 \
+            --candidates data/gold_candidates.jsonl --embedder fake
+          python -m agent.eval gate --retrieval-eval data/retrieval_eval_natural.jsonl \
+            --min-recall-at-5 0.60 --min-retrieval-samples 11 \
+            --candidates data/gold_candidates.jsonl --embedder fake

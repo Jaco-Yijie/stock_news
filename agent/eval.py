@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import random
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
@@ -608,6 +609,346 @@ def render_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------- 检索与引用评测（Phase 4） ----------
+
+RETRIEVAL_EVAL_PATH = DATA_DIR / "retrieval_eval.jsonl"
+DEFAULT_RETRIEVAL_CANDIDATES = DATA_DIR / "gold_candidates.jsonl"
+RETRIEVAL_K = 5
+_CITATION_MARKER = re.compile(r"\[(\d+)\]")
+
+
+def load_retrieval_eval(path: str | Path = RETRIEVAL_EVAL_PATH) -> list[dict[str, Any]]:
+    """读取检索评测集：每行 {query, sector, expected_news_keys}。"""
+    rows: list[dict[str, Any]] = []
+    with Path(path).open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def evaluate_retrieval(
+    rows: list[dict[str, Any]],
+    retriever: Any,
+    *,
+    k: int = RETRIEVAL_K,
+) -> dict[str, Any]:
+    """检索指标：Recall@k、MRR、命中率（按板块拆解）。
+
+    expected_news_keys 为期望命中的新闻主键（归一化链接）；一条查询可以标多个。
+    `sector` 非空时把检索限制在该板块内，与线上 search_news 的用法一致。
+    """
+    by_sector: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    evaluated: list[dict[str, Any]] = []
+    skipped = 0
+    for row in rows:
+        query = str(row.get("query") or "").strip()
+        expected = {str(key) for key in (row.get("expected_news_keys") or []) if str(key)}
+        if not query or not expected:
+            skipped += 1
+            continue
+        sector = str(row.get("sector") or "").strip() or None
+        hits = retriever.search(query, sector=sector, limit=k)
+        keys: list[str] = []
+        for hit in hits:
+            key = str(hit.get("news_key") or hit.get("link") or "")
+            if key and key not in keys:
+                keys.append(key)
+        first_rank = next((i + 1 for i, key in enumerate(keys) if key in expected), None)
+        recall = len(expected & set(keys[:k])) / len(expected)
+        entry = {
+            "id": row.get("id", ""),
+            "query": query,
+            "sector": sector or "",
+            "recall": recall,
+            "reciprocal_rank": 0.0 if first_rank is None else 1.0 / first_rank,
+            "hit": first_rank is not None,
+            "returned": len(keys),
+        }
+        evaluated.append(entry)
+        by_sector[entry["sector"] or "未分类"].append(entry)
+
+    samples = len(evaluated)
+
+    def _aggregate(items: list[dict[str, Any]]) -> dict[str, Any]:
+        count = len(items)
+        if not count:
+            return {"samples": 0, "recall_at_k": None, "mrr": None, "hit_rate": None}
+        return {
+            "samples": count,
+            "recall_at_k": sum(item["recall"] for item in items) / count,
+            "mrr": sum(item["reciprocal_rank"] for item in items) / count,
+            "hit_rate": sum(1 for item in items if item["hit"]) / count,
+        }
+
+    result = {"k": k, "aggregate": _aggregate(evaluated), "skipped": skipped,
+              "by_sector": {sector: _aggregate(items) for sector, items in sorted(by_sector.items())}}
+    result["samples"] = result["aggregate"]["samples"]
+    return result
+
+
+def render_retrieval(result: dict[str, Any]) -> str:
+    agg = result["aggregate"]
+    lines = [
+        "# 检索评测",
+        "",
+        f"- 样本 {agg['samples']} 条（跳过 {result.get('skipped', 0)} 条），k={result['k']}",
+        "",
+        f"| Recall@{result['k']} | MRR | 命中率 |",
+        "|---|---:|---:|",
+    ]
+    if not agg["samples"]:
+        lines.append("| — | — | — |")
+    else:
+        lines.append(
+            f"| {agg['recall_at_k']:.3f} | {agg['mrr']:.3f} | {agg['hit_rate']:.3f} |"
+        )
+    lines += ["", "## 按板块", "", f"| 板块 | 样本 | Recall@{result['k']} | MRR | 命中率 |",
+              "|---|---:|---:|---:|---:|"]
+    for sector, entry in result["by_sector"].items():
+        if not entry["samples"]:
+            continue
+        lines.append(
+            f"| {sector} | {entry['samples']} | {entry['recall_at_k']:.3f} "
+            f"| {entry['mrr']:.3f} | {entry['hit_rate']:.3f} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _citation_fields(record: dict[str, Any]) -> tuple[str, list[Any], list[Any]]:
+    digest, snippets, cited = (record.get(key) for key in ("digest", "retrieval", "citations"))
+    if digest is not None and not isinstance(digest, str):
+        raise ValueError("trace 中 digest 必须是字符串")
+    if any(value is not None and not isinstance(value, list) for value in (snippets, cited)):
+        raise ValueError("trace 中 retrieval 和 citations 必须是列表")
+    return digest or "", snippets or [], cited or []
+
+
+def _snippet_at(snippets: list[Any], number: int) -> dict[str, Any]:
+    if 1 <= number <= len(snippets) and isinstance(snippets[number - 1], dict):
+        return snippets[number - 1]
+    return {}
+
+
+def _has_link(snippet: dict[str, Any]) -> bool:
+    link = snippet.get("link")
+    return isinstance(link, str) and bool(link.strip())
+
+
+def evaluate_citations(trace: Any) -> dict[str, Any]:
+    """校验标记和来源表的结构一致性，不判断片段是否支持结论。"""
+    records = trace.values() if isinstance(trace, dict) else trace
+    sectors = uncited = markers = valid_markers = citations = grounded = missing = 0
+    for record in records:
+        digest, snippets, cited = _citation_fields(record)
+        numbers = [int(raw) for raw in _CITATION_MARKER.findall(digest)]
+        sectors += bool(digest.strip())
+        uncited += bool(digest.strip() and not numbers)
+        markers += len(numbers)
+        valid = [number for number in numbers if _has_link(_snippet_at(snippets, number))]
+        valid_markers += len(valid)
+        marker_indexes = set(valid)
+        grounded_indexes: set[int] = set()
+        for citation in cited:
+            if not isinstance(citation, dict) or type(citation.get("index")) is not int:
+                continue
+            index = citation["index"]
+            if index in marker_indexes and index not in grounded_indexes:
+                snippet = _snippet_at(snippets, index)
+                if (citation.get("link") == snippet["link"]
+                        and citation.get("news_key", "") == snippet.get("news_key", "")):
+                    grounded_indexes.add(index)
+        citations += len(cited)
+        grounded += len(grounded_indexes)
+        missing += len(marker_indexes - grounded_indexes)
+    return {
+        "sectors": sectors,
+        "uncited_sectors": uncited,
+        "markers": markers,
+        "valid_markers": valid_markers,
+        "citation_precision": (valid_markers / markers) if markers else None,
+        "citations": citations,
+        "grounded_citations": grounded,
+        "grounding_rate": (grounded / citations) if citations else None,
+        "missing_citations": missing,
+    }
+
+
+def citation_audit_rows(trace: dict[tuple[str, str], dict[str, Any]]) -> list[dict[str, Any]]:
+    """每个 [n] 出现一次即导出一行；保留原日报便于连同上下文人工判定。"""
+    rows = []
+    for (date, sector), record in sorted(trace.items()):
+        digest, snippets, cited = _citation_fields(record)
+        for occurrence, match in enumerate(_CITATION_MARKER.finditer(digest), 1):
+            number = int(match[1])
+            rows.append({
+                "date": date, "sector": sector, "pipeline": record.get("pipeline", ""),
+                "occurrence": occurrence, "index": number, "marker_offset": match.start(),
+                "digest": digest, "retrieved_snippet": _snippet_at(snippets, number) or None,
+                "citation_entries": [entry for entry in cited if isinstance(entry, dict)
+                                     and type(entry.get("index")) is int and entry["index"] == number],
+                "human_verdict": "", "human_note": "",
+            })
+    return rows
+
+
+def run_offline_citation_smoke(path: str | Path) -> list[dict[str, Any]]:
+    """运行真实检索和日报链路；只有模型回复固定，不读取任何供应商配置。"""
+    from agent.graph import PIPELINE_REACT_ONLY, run_agent
+    from rag.cache import QueryCache
+    from rag.embed import FakeEmbedder
+    from rag.index import index_jsonl
+    from rag.retrieve import HybridRetriever, IdentityReranker
+    from rag.store import RagStore
+    from tools import digest, search_news
+
+    candidates = load_candidates(path)
+    if len(candidates) != 2 or any(len(items) != 2 for items in candidates.values()):
+        raise ValueError("引用冒烟夹具必须有两个板块、各两条新闻")
+    expected = {sector: {item["原文链接"] for item in items} for sector, items in candidates.items()}
+
+    class ScriptedDecision:
+        def complete(self, system_prompt, user_prompt, temperature=None):
+            return '{"action":"final","kept_ids":["n0","n1"],"dropped":[]}'
+
+    class ScriptedDigest:
+        def complete(self, system_prompt, user_prompt):
+            payload = json.loads(user_prompt)
+            sources = payload.get("sources") or []
+            if [s.get("n") for s in sources] != [1, 2] or not all(s.get("snippet") for s in sources):
+                raise ValueError("日报提示未收到两条编号的检索片段")
+            if {s.get("title") for s in sources} != {item["title"] for item in payload["news"]}:
+                raise ValueError("日报提示引用了夹具以外的新闻")
+            return "离线演练：已收到第二条资料[2]。也已收到第一条资料[1]。"
+
+    # 装配点为模块全局；运行后恢复调用者已有的配置（包括索引所有权）。
+    old_verifier = digest._llm_verifier
+    old_retriever, old_owns_store = search_news._retriever, search_news._owns_store
+    date = "2026-12-15"  # 固定快照的评测标签，不读取当前时间。
+    with RagStore(":memory:") as store:
+        embedder = FakeEmbedder()
+        index_jsonl(path, store, embedder)
+        try:
+            search_news.set_retriever(HybridRetriever(
+                store, embedder, IdentityReranker(), cache=QueryCache(mode="off"),
+            ))
+            digest.set_llm_verifier(ScriptedDigest())
+            report = run_agent(list(candidates), date, ScriptedDecision(), push=False,
+                               pipeline=PIPELINE_REACT_ONLY, candidates_by_sector=candidates)
+        finally:
+            digest.set_llm_verifier(old_verifier)
+            search_news._retriever, search_news._owns_store = old_retriever, old_owns_store
+    if len(report.trace) != len(expected) or {row["sector"] for row in report.trace} != set(expected):
+        raise ValueError("日报 trace 未覆盖离线夹具的全部板块")
+    for row in report.trace:
+        sector = row["sector"]
+        if not row.get("replay") or row.get("agent_fallback") or row.get("llm_calls") != 1:
+            raise ValueError(f"{sector} 未完成脚本化重放")
+        text, snippets, _ = _citation_fields(row)
+        if set(_CITATION_MARKER.findall(text)) != {"1", "2"}:
+            raise ValueError(f"{sector} 未生成含 [1] 和 [2] 的日报")
+        if len(snippets) != 2 or {_snippet_at(snippets, i).get("link") for i in (1, 2)} != expected[sector]:
+            raise ValueError(f"{sector} 缺少预期夹具的检索片段")
+    return [{**row, "date": date} for row in report.trace]
+
+
+def render_citations(result: dict[str, Any]) -> str:
+    precision = result.get("citation_precision")
+    grounding = result.get("grounding_rate")
+    lines = [
+        "## 引用正确率（结构规则，不评估证据是否支持论断）",
+        "",
+        "| 板块数 | 标记数 | 有效标记 | 引用正确率 | 引用条目 | 可溯源 | 溯源率 |",
+        "|---:|---:|---:|---:|---:|---:|---:|",
+        f"| {result['sectors']} | {result['markers']} | {result['valid_markers']} | "
+        + (f"{precision:.3f}" if precision is not None else "—")
+        + f" | {result['citations']} | {result['grounded_citations']} | "
+        + (f"{grounding:.3f}" if grounding is not None else "—") + " |",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_retrieval_retriever(
+    *,
+    candidates_path: str | Path = DEFAULT_RETRIEVAL_CANDIDATES,
+    embedder_name: str = "fake",
+    index_path: str | Path | None = None,
+) -> Any:
+    """构造评测用检索器：优先读现有索引；否则用候选快照在内存里临时建索引。"""
+    from rag.embed import BGE_M3Embedder, FakeEmbedder
+    from rag.index import index_jsonl
+    from rag.retrieve import HybridRetriever, get_reranker
+    from rag.store import RagStore
+
+    embedder = FakeEmbedder() if embedder_name == "fake" else BGE_M3Embedder()
+    if index_path:
+        store = RagStore(index_path)
+    else:
+        store = RagStore(":memory:")
+        index_jsonl(candidates_path, store, embedder)
+    return HybridRetriever(store, embedder, get_reranker())
+
+
+def gate_retrieval_metrics(
+    result: dict[str, Any],
+    *,
+    min_recall: float | None = None,
+    min_samples: int | None = None,
+) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    agg = result["aggregate"]
+    if min_samples is not None:
+        checks.append({
+            "check": "retrieval_samples",
+            "actual": agg["samples"],
+            "min": min_samples,
+            "status": "pass" if agg["samples"] >= min_samples else "fail",
+        })
+    if min_recall is not None:
+        recall = agg.get("recall_at_k")
+        if recall is None:
+            checks.append({
+                "check": f"retrieval_recall@{result['k']}",
+                "status": "fail",
+                "detail": "无可评测样本",
+            })
+        else:
+            checks.append({
+                "check": f"retrieval_recall@{result['k']}",
+                "actual": round(recall, 4),
+                "min": min_recall,
+                "status": "pass" if recall >= min_recall else "fail",
+            })
+    return checks
+
+
+def gate_citation_metrics(
+    result: dict[str, Any],
+    *,
+    min_precision: float | None = None,
+) -> list[dict[str, Any]]:
+    if min_precision is None:
+        return []
+    precision = result.get("citation_precision")
+    if precision is None:
+        return [{"check": "citation_precision", "status": "fail", "detail": "无日报引用"}]
+    issues = (result["citations"] - result["grounded_citations"]
+              + result["missing_citations"] + result["uncited_sectors"])
+    return [{
+        "check": "citation_precision",
+        "actual": round(precision, 4),
+        "min": min_precision,
+        "status": "pass" if precision >= min_precision else "fail",
+    }, {
+        "check": "citation_sources",
+        "actual": issues,
+        "status": "fail" if issues else "pass",
+        "detail": "未标注日报、缺失或不匹配的来源条目数；要求为 0",
+    }]
+
+
 # ---------- CLI ----------
 
 def main() -> int:
@@ -638,6 +979,36 @@ def main() -> int:
     check.add_argument("--min-samples", type=int, default=None)
     check.add_argument("--trace", nargs="+", help="仅使用本次重放预测，要求完整覆盖")
     check.add_argument("--pipeline", default="full", help="--trace 对应的重放档位")
+    check.add_argument("--retrieval-eval", default=None,
+                       help=f"检索评测集路径（默认 {RETRIEVAL_EVAL_PATH}）")
+    check.add_argument("--min-recall-at-5", type=float, default=None,
+                       help="检索 Recall@5 下限，设置后自动运行检索评测")
+    check.add_argument("--min-retrieval-samples", type=int, default=None)
+    check.add_argument("--min-citation-precision", type=float, default=None,
+                       help="日报引用正确率下限（规则判定）；需与 --trace 同用")
+    check.add_argument("--candidates", default=str(DEFAULT_RETRIEVAL_CANDIDATES),
+                       help="无 --index 时用于临时建索引的候选快照")
+    check.add_argument("--index", default=None, help="已有 RAG SQLite 索引路径")
+    check.add_argument("--embedder", default="fake", choices=["fake", "bge-m3"],
+                       help="检索评测嵌入器，CI 用 fake")
+
+    retrieval = sub.add_parser("retrieval", help="检索评测：Recall@5 / MRR / 命中率")
+    retrieval.add_argument("--eval", default=str(RETRIEVAL_EVAL_PATH))
+    retrieval.add_argument("--candidates", default=str(DEFAULT_RETRIEVAL_CANDIDATES))
+    retrieval.add_argument("--embedder", default="fake", choices=["fake", "bge-m3"])
+    retrieval.add_argument("--index", default=None)
+    retrieval.add_argument("--k", type=int, default=RETRIEVAL_K)
+    retrieval.add_argument("--out", default=None)
+
+    smoke = sub.add_parser("citation-smoke", help="离线运行检索→日报→引用门禁（脚本化模型回复）")
+    smoke.add_argument("--candidates", default=str(DATA_DIR / "citation_smoke_candidates.jsonl"))
+    smoke.add_argument("--trace-out", help="输出本次冒烟 trace（JSONL）")
+
+    audit = sub.add_parser("citation-audit", help="从已有 trace 导出带上下文和片段的人工抽检 JSONL")
+    audit.add_argument("--trace", nargs="+", required=True)
+    audit.add_argument("--out", required=True)
+    audit.add_argument("--limit", type=int, help="抽检条数，默认导出全部")
+    audit.add_argument("--seed", type=int, default=0)
 
     args = parser.parse_args()
     if args.command == "sample":
@@ -670,11 +1041,56 @@ def main() -> int:
                          ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "retrieval":
+        rows = load_retrieval_eval(args.eval)
+        retriever = build_retrieval_retriever(
+            candidates_path=args.candidates, embedder_name=args.embedder,
+            index_path=args.index,
+        )
+        result = evaluate_retrieval(rows, retriever, k=args.k)
+        report = render_retrieval(result)
+        if args.out:
+            Path(args.out).write_text(report, encoding="utf-8")
+        print(report)
+        return 0
+
+    if args.command == "citation-smoke":
+        try:
+            trace = run_offline_citation_smoke(args.candidates)
+            result = evaluate_citations(trace)
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"离线引用门禁失败：{exc}\n")
+        if args.trace_out:
+            save_gold(trace, args.trace_out)
+        checks = gate_citation_metrics(result, min_precision=1.0)
+        ok = all(check["status"] == "pass" for check in checks)
+        print(render_citations(result))
+        print(render_gate({"checks": checks, "ok": ok}))
+        return 0 if ok else 1
+
+    if args.command == "citation-audit":
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit 必须为正整数")
+        try:
+            rows = citation_audit_rows(load_trace(args.trace))
+            if not rows:
+                raise ValueError("trace 中没有可抽检的 [n] 引用标记")
+            if args.limit is not None and args.limit < len(rows):
+                selected = sorted(random.Random(args.seed).sample(range(len(rows)), args.limit))
+                rows = [rows[index] for index in selected]
+            save_gold(rows, args.out)
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"引用抽检导出失败：{exc}\n")
+        print(f"导出 {len(rows)} 条引用（未评审）：{args.out}")
+        return 0
+
     if args.command == "gate":
         gold = load_gold(args.gold)
+        trace = None
         if args.trace:
             try:
-                gold = gate_replay_rows(gold, load_trace(args.trace), pipeline=args.pipeline,
+                trace = load_trace(args.trace)
+                gold = gate_replay_rows(gold, trace, pipeline=args.pipeline,
                                         require_agent=args.min_agent_f1 is not None)
             except (OSError, ValueError) as exc:
                 parser.exit(1, f"评测门禁失败：{exc}\n")
@@ -684,6 +1100,27 @@ def main() -> int:
             agent_min_f1=args.min_agent_f1,
             min_samples=args.min_samples,
         )
+        extra_checks: list[dict[str, Any]] = []
+        if args.min_recall_at_5 is not None or args.min_retrieval_samples is not None or args.retrieval_eval:
+            retrieval_rows = load_retrieval_eval(args.retrieval_eval or RETRIEVAL_EVAL_PATH)
+            retriever = build_retrieval_retriever(
+                candidates_path=args.candidates, embedder_name=args.embedder,
+                index_path=args.index,
+            )
+            extra_checks += gate_retrieval_metrics(
+                evaluate_retrieval(retrieval_rows, retriever),
+                min_recall=args.min_recall_at_5,
+                min_samples=args.min_retrieval_samples,
+            )
+        if args.min_citation_precision is not None:
+            if trace is None:
+                parser.exit(1, "引用门禁需要同时提供 --trace\n")
+            extra_checks += gate_citation_metrics(
+                evaluate_citations(trace), min_precision=args.min_citation_precision
+            )
+        if extra_checks:
+            report["checks"] += extra_checks
+            report["ok"] = all(check["status"] != "fail" for check in report["checks"])
         print(render_gate(report))
         return 0 if report["ok"] else 1
 

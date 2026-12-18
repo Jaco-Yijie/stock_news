@@ -12,3 +12,6 @@ skills-lock.json
 agent_trace.jsonl
 compare_report.md
 compare_report.json
+data/rag_index.sqlite3
+.hf_cache/
+.phase4_*_trace.jsonl

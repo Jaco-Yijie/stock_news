@@ -35,7 +35,11 @@ class FakeResponse:
         return {"choices": [{"message": {"content": self._content}}]}
 
 
-def _verifier(script: list[Any], **overrides: Any) -> tuple[ChatCompletionsLLMVerifier, list[dict], list[float]]:
+def _verifier(
+    script: list[Any],
+    recorder: Any = None,
+    **overrides: Any,
+) -> tuple[ChatCompletionsLLMVerifier, list[dict], list[float]]:
     """script 元素可以是 FakeResponse、要抛出的异常，或 callable。"""
     calls: list[dict[str, Any]] = []
     sleeps: list[float] = []
@@ -56,7 +60,8 @@ def _verifier(script: list[Any], **overrides: Any) -> tuple[ChatCompletionsLLMVe
     )
     config_kwargs.update(overrides)
     verifier = ChatCompletionsLLMVerifier(
-        LLMProviderConfig(**config_kwargs), post=fake_post, sleep=sleeps.append
+        LLMProviderConfig(**config_kwargs), post=fake_post, sleep=sleeps.append,
+        recorder=recorder,
     )
     return verifier, calls, sleeps
 
@@ -299,3 +304,136 @@ def test_invalid_attempt_env_falls_back_to_default(
 
     assert verifier is not None
     assert verifier.max_attempts == llm_provider.DEFAULT_MAX_ATTEMPTS
+
+
+# ---------- Phase 0 埋点：usage / 耗时 / 重试 ----------
+
+def _chat_with_usage(content: str, prompt: int, completion: int) -> dict[str, Any]:
+    return {
+        "choices": [{"message": {"content": content}}],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+    }
+
+
+def test_recorder_captures_usage_model_version_latency_and_retry_flag() -> None:
+    """每次 LLM 调用都要留下 model / prompt_version / 耗时 / usage / 是否重试。"""
+    recorder = llm_provider.LLMCallRecorder()
+    verifier, _, _ = _verifier(
+        [FakeResponse(_chat_with_usage("ok", 120, 45))], recorder=recorder
+    )
+
+    assert verifier.complete("系统", "用户") == "ok"
+
+    assert len(recorder.records) == 1
+    record = recorder.records[0]
+    assert record.model == "test-model"
+    assert record.prompt_version == llm_provider.PROMPT_VERSION
+    assert record.operation == "complete"
+    assert record.prompt_tokens == 120
+    assert record.completion_tokens == 45
+    assert record.attempts == 1
+    assert record.retried is False
+    assert record.ok is True
+    assert record.latency_ms >= 0
+
+
+def test_recorder_marks_retried_call_and_keeps_successful_usage() -> None:
+    """503 后重试成功：一次调用只记一条，attempts=2、retried=True，usage 取成功响应。"""
+    recorder = llm_provider.LLMCallRecorder()
+    verifier, calls, _ = _verifier([
+        FakeResponse("", status_code=503),
+        FakeResponse(_chat_with_usage("ok", 10, 5)),
+    ], recorder=recorder)
+
+    assert verifier.complete("系统", "用户") == "ok"
+
+    assert len(calls) == 2
+    assert len(recorder.records) == 1
+    record = recorder.records[0]
+    assert record.attempts == 2
+    assert record.retried is True
+    assert record.prompt_tokens == 10
+    assert record.completion_tokens == 5
+    assert record.ok is True
+
+
+def test_recorder_records_permanent_failure_without_tokens() -> None:
+    """永久失败也要留痕（耗时 + 尝试次数），否则重试率与失败率都会失真。"""
+    recorder = llm_provider.LLMCallRecorder()
+    verifier, calls, _ = _verifier([FakeResponse("", status_code=401)], recorder=recorder)
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        verifier.complete("系统", "用户")
+
+    assert len(calls) == 1
+    assert len(recorder.records) == 1
+    record = recorder.records[0]
+    assert record.ok is False
+    assert record.error == "HTTPError"
+    assert record.attempts == 1
+    assert record.retried is False
+    assert record.prompt_tokens == 0 and record.completion_tokens == 0
+    assert record.latency_ms >= 0
+
+
+def test_recorder_reads_responses_api_usage() -> None:
+    """doubao /responses 分支的 usage 字段叫 input_tokens / output_tokens。"""
+    recorder = llm_provider.LLMCallRecorder()
+    verifier, _, _ = _verifier(
+        [FakeResponse({
+            "output_text": "结果",
+            "usage": {"input_tokens": 30, "output_tokens": 12},
+        })],
+        recorder=recorder,
+        provider="doubao",
+        endpoint="https://example.com/api/v3/responses",
+    )
+
+    verifier.complete("系统", "用户", temperature=0.0)
+
+    record = recorder.records[0]
+    assert record.prompt_tokens == 30
+    assert record.completion_tokens == 12
+
+
+def test_recorder_records_verify_calls_with_operation() -> None:
+    recorder = llm_provider.LLMCallRecorder()
+    verifier, _, _ = _verifier(
+        [FakeResponse(_chat_with_usage(
+            '{"shouldKeep": true, "category": "半导体芯片", "confidence": 0.9, "reason": "相关"}',
+            80, 20,
+        ))],
+        recorder=recorder,
+    )
+
+    verifier.verify({"标题": "某公司扩产芯片产能"}, "半导体芯片", {"matchedKeywords": ["芯片"]})
+
+    record = recorder.records[0]
+    assert record.operation == "verify"
+    assert record.prompt_tokens == 80
+    assert record.completion_tokens == 20
+
+
+def test_env_loaded_verifier_attaches_recorder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """从环境装配的 verifier 必须默认带 recorder，否则线上埋点永远为空。"""
+    monkeypatch.setenv("LLM_VERIFY_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    monkeypatch.setenv("DEEPSEEK_ENDPOINT", "https://example.com/v1/chat/completions")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "m")
+
+    verifier, _ = llm_provider.load_llm_verifier_from_env()
+
+    assert verifier is not None
+    assert isinstance(verifier.recorder, llm_provider.LLMCallRecorder)
+    assert verifier.recorder.records == []
+
+
+def test_recorder_tolerates_missing_usage() -> None:
+    recorder = llm_provider.LLMCallRecorder()
+    verifier, _, _ = _verifier([FakeResponse("ok")], recorder=recorder)
+
+    assert verifier.complete("系统", "用户") == "ok"
+
+    record = recorder.records[0]
+    assert record.prompt_tokens == 0 and record.completion_tokens == 0
+    assert record.ok is True

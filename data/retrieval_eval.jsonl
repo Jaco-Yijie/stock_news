@@ -1,0 +1,64 @@
+{"id": "r001", "query": "大厂砸了千亿为何还缺算力？", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955653284.html"], "source_id": "c039"}
+{"id": "r002", "query": "【环球财经】巴西成立国家人工智能研究所", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955637855.html"], "source_id": "c043"}
+{"id": "r003", "query": "视频大模型价格战开打 AI赋能传媒领域降本增效", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955266831.html"], "source_id": "c050"}
+{"id": "r004", "query": "苹果宣布Siri人工智能27.3软件更新今日上线", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955051248.html"], "source_id": "c054"}
+{"id": "r005", "query": "智驾云国产算力占比超75%", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954917391.html"], "source_id": "c059"}
+{"id": "r006", "query": "AI芯片担保融资规模突破2000亿美元！杠杆风险隐现", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954799811.html"], "source_id": "c063"}
+{"id": "r007", "query": "IDCC2026披露", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954742143.html"], "source_id": "c066"}
+{"id": "r008", "query": "警惕AI大模型火热发展背后的数据风险", "sector": "人工智能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954402680.html"], "source_id": "c075"}
+{"id": "r009", "query": "消费级储能的分化与系统之战", "sector": "储能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955666510.html"], "source_id": "c191"}
+{"id": "r010", "query": "海辰储能召开第四届生态日", "sector": "储能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954865142.html"], "source_id": "c195"}
+{"id": "r011", "query": "比亚迪储能钠离子电池正式投运", "sector": "储能", "expected_news_keys": ["https://stock.eastmoney.com/a/202612143954521017.html"], "source_id": "c199"}
+{"id": "r012", "query": "比亚迪储能钠离子电池在青岛港口应用", "sector": "储能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612113953458068.html"], "source_id": "c203"}
+{"id": "r013", "query": "特变电工推出全新移动式储能系统", "sector": "储能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612113952742327.html"], "source_id": "c207"}
+{"id": "r014", "query": "新型储能装机突破160GW", "sector": "储能", "expected_news_keys": ["https://finance.eastmoney.com/a/202612093951362370.html"], "source_id": "c212"}
+{"id": "r015", "query": "海博思创向罗马尼亚两大光储项目发运860MWh储能系统", "sector": "储能", "expected_news_keys": ["http://finance.eastmoney.com/a/202612043947526244.html"], "source_id": "c218"}
+{"id": "r016", "query": "政企对接落地多项光储项目", "sector": "储能", "expected_news_keys": ["http://stock.eastmoney.com/a/202611203936025626.html"], "source_id": "c224"}
+{"id": "r017", "query": "麦科医药核心产品XTL6001启动II期临床试验", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955650828.html"], "source_id": "c118"}
+{"id": "r018", "query": "一品红", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955614259.html"], "source_id": "c122"}
+{"id": "r019", "query": "III期临床试验达到主要疗效终点 方盛制药第四款中药创新药获突破", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954926594.html"], "source_id": "c127"}
+{"id": "r020", "query": "复宏汉霖注射用HLX49获批1期临床试验", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954761519.html"], "source_id": "c131"}
+{"id": "r021", "query": "北上海生物医药产业园启动2027年生态焕新行动", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612133954401345.html"], "source_id": "c138"}
+{"id": "r022", "query": "国产ADC赛道再迎突破", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612113953473939.html"], "source_id": "c143"}
+{"id": "r023", "query": "最高约44亿美元！瑞博生物siRNA药物出海！科伦博泰ADCⅢ期报捷！科创创新药", "sector": "创新药", "expected_news_keys": ["https://stock.eastmoney.com/a/202612103952257724.html"], "source_id": "c148"}
+{"id": "r024", "query": "迈威生物", "sector": "创新药", "expected_news_keys": ["https://finance.eastmoney.com/a/202612063948558886.html"], "source_id": "c154"}
+{"id": "r025", "query": "英伟达允许亚马逊将芯片付款期限延长至多一年", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955640322.html"], "source_id": "c003"}
+{"id": "r026", "query": "SK海力士拟在日本建半导体封测厂", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955428084.html"], "source_id": "c011"}
+{"id": "r027", "query": "4600亿芯片巨头", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143955023467.html"], "source_id": "c015"}
+{"id": "r028", "query": "大港股份", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954819967.html"], "source_id": "c018"}
+{"id": "r029", "query": "半导体股普跌 博通与TOPPAN明年试产AI半导体玻璃基板", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954622027.html"], "source_id": "c022"}
+{"id": "r030", "query": "英飞凌与CUMI合作 建设印度最大、最先进碳化硅衬底晶圆制造厂", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612113953420023.html"], "source_id": "c027"}
+{"id": "r031", "query": "全球前十大晶圆代工厂总产值再创新高", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612103952342027.html"], "source_id": "c033"}
+{"id": "r032", "query": "机构", "sector": "半导体芯片", "expected_news_keys": ["https://finance.eastmoney.com/a/202612093951111789.html"], "source_id": "c037"}
+{"id": "r033", "query": "紫竹高科涨停 公司产品铝塑膜是软包锂电池封装材料", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955572420.html"], "source_id": "c078"}
+{"id": "r034", "query": "固态锂电池安全技术规范国标启动会召开", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954761619.html"], "source_id": "c085"}
+{"id": "r035", "query": "蔚来", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954465131.html"], "source_id": "c091"}
+{"id": "r036", "query": "金冠股份", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612113953469590.html"], "source_id": "c097"}
+{"id": "r037", "query": "固态锂电池安全技术规范国标启动会召开 有望助推固态电池商业化进程", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612113952986191.html"], "source_id": "c103"}
+{"id": "r038", "query": "充电桩扩容", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612103951620467.html"], "source_id": "c107"}
+{"id": "r039", "query": "华为公布电动车辆避障转向专利申请", "sector": "新能源汽车", "expected_news_keys": ["https://finance.eastmoney.com/a/202612073948863284.html"], "source_id": "c112"}
+{"id": "r040", "query": "从充电桩到充电线", "sector": "新能源汽车", "expected_news_keys": ["http://biz.eastmoney.com/a/202611213936823084.html"], "source_id": "c117"}
+{"id": "r041", "query": "11月工业机器人产量同比增长17.2%", "sector": "机器人", "expected_news_keys": ["https://stock.eastmoney.com/a/202612153955673937.html"], "source_id": "c155"}
+{"id": "r042", "query": "赛力斯首款消费级机器人即将亮相", "sector": "机器人", "expected_news_keys": ["https://stock.eastmoney.com/a/202612153955610084.html"], "source_id": "c163"}
+{"id": "r043", "query": "11月份我国工业机器人产量同比增长17.2%", "sector": "机器人", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955581690.html"], "source_id": "c167"}
+{"id": "r044", "query": "车企竞速机器人赛道", "sector": "机器人", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954896253.html"], "source_id": "c171"}
+{"id": "r045", "query": "机器人上山“越野” 蚂蚁集团悬赏100万元找“山地王者”", "sector": "机器人", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954970789.html"], "source_id": "c173"}
+{"id": "r046", "query": "特斯拉更新人形机器人量产节点", "sector": "机器人", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954499354.html"], "source_id": "c179"}
+{"id": "r047", "query": "双环传动", "sector": "机器人", "expected_news_keys": ["https://finance.eastmoney.com/a/202612103952556227.html"], "source_id": "c182"}
+{"id": "r048", "query": "宁波东力", "sector": "机器人", "expected_news_keys": ["https://finance.eastmoney.com/a/202612093951465677.html"], "source_id": "c186"}
+{"id": "r049", "query": "美元存款利率重返4% “高息诱惑”背后还要算汇率账", "sector": "银行", "expected_news_keys": ["https://forex.eastmoney.com/a/202612153955641757.html"], "source_id": "c225"}
+{"id": "r050", "query": "徽商银行", "sector": "银行", "expected_news_keys": ["https://bank.eastmoney.com/a/202612153955323065.html"], "source_id": "c230"}
+{"id": "r051", "query": "5年期银行定期存款利率再跌！大额存单利率却逆势上涨", "sector": "银行", "expected_news_keys": ["https://bank.eastmoney.com/a/202612143954950625.html"], "source_id": "c235"}
+{"id": "r052", "query": "18家银行集体被处罚 有银行要求员工每天拨打25通营销电话 打不完就被扣款", "sector": "银行", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954851162.html"], "source_id": "c240"}
+{"id": "r053", "query": "业内专家", "sector": "银行", "expected_news_keys": ["https://finance.eastmoney.com/a/202612143954750882.html"], "source_id": "c245"}
+{"id": "r054", "query": "5年期存款利率再降", "sector": "银行", "expected_news_keys": ["https://bank.eastmoney.com/a/202612143954583736.html"], "source_id": "c254"}
+{"id": "r055", "query": "一家商业银行如何与快速迭代的前沿赛道保持同频共振？", "sector": "银行", "expected_news_keys": ["https://bank.eastmoney.com/a/202612083950065472.html"], "source_id": "c258"}
+{"id": "r056", "query": "渝农商行", "sector": "银行", "expected_news_keys": ["https://bank.eastmoney.com/a/202612043947806012.html"], "source_id": "c263"}
+{"id": "r057", "query": "澳大利亚央行售出约36吨黄金 接近该央行黄金持仓总量的一半", "sector": "黄金", "expected_news_keys": ["https://forex.eastmoney.com/a/202612153955638121.html"], "source_id": "c265"}
+{"id": "r058", "query": "韩国央行首购本土黄金", "sector": "黄金", "expected_news_keys": ["https://stock.eastmoney.com/a/202612153955562180.html"], "source_id": "c269"}
+{"id": "r059", "query": "韩国央行时隔13年重启购金 买入350公斤黄金", "sector": "黄金", "expected_news_keys": ["https://forex.eastmoney.com/a/202612153955536762.html"], "source_id": "c270"}
+{"id": "r060", "query": "金价大幅波动难挡央行购金步伐 韩国央行13年来首度出手", "sector": "黄金", "expected_news_keys": ["https://finance.eastmoney.com/a/202612153955331143.html"], "source_id": "c275"}
+{"id": "r061", "query": "黄金周报", "sector": "黄金", "expected_news_keys": ["https://stock.eastmoney.com/a/202612143954848844.html"], "source_id": "c284"}
+{"id": "r062", "query": "世界黄金协会发布最新报告", "sector": "黄金", "expected_news_keys": ["https://stock.eastmoney.com/a/202612113953321365.html"], "source_id": "c290"}
+{"id": "r063", "query": "看懂央行长期购金", "sector": "黄金", "expected_news_keys": ["https://forex.eastmoney.com/a/202612103952309581.html"], "source_id": "c291"}
+{"id": "r064", "query": "波兰央行再放购金信号！提出2027年底黄金储备达到1000吨", "sector": "黄金", "expected_news_keys": ["https://forex.eastmoney.com/a/202612053948147038.html"], "source_id": "c295"}

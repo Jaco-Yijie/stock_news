@@ -250,6 +250,79 @@ python -m agent.eval gate --gold data/gold_set.jsonl --trace "$trace" \
 - `--all` 在重放模式下指快照内的板块，不会去抓快照之外的板块
 - 请求了快照里没有的板块会告警并跳过，**不会回落到实时抓取**——两批候选混在一个 run 里，评测就再也对不上 gold 集，而且不会有任何报错
 
+### 成本与延迟报告
+
+每次 LLM 调用都会记录 `usage`（prompt/completion token）、耗时与重试次数，写进 trace 的板块级字段和调用级 `llm_call_log`：
+
+```bash
+python -m agent.metrics --trace "$trace" --pipeline full
+python -m agent.metrics --trace "$trace" --pipeline full --json-out metrics.json
+```
+
+报告区分决策调用与 `digest_llm_call_log` 日报生成调用，并分别统计 token、时延与参考成本。端到端 P50/P95 按板块统计；重放不含抓取与推送。价格表里的单价为元/千 token 的占位参考值，正式引用前需按供应商账单校准。基线与真实对照见 [评测报告](docs/EVAL.md)。
+
+`--compact` 是可选实验档，精简 Planner / Executor / Critic 提示与检索观察，不更改决策 schema、采样温度或默认配置。`--pipeline no-planner --compact` 可单独测 Planner 调用的开销。用 `python -m agent.compare_runs --baseline "$standard" --trial "$compact"` 对比两份独立重放 trace；脚本只看新预测，拒绝缺覆盖或规则兜底，默认要求 F1 ≥ 0.90 且相对基线下降不超过 1 个百分点。295 条豆包真实重放中，精简档总 token 下降 13.9%，但 F1 从 0.9432 降到 0.9188，未过回归门禁，故默认仍为标准档。完整日报试验因供应商欠费只完成 5/8 板块，不报告全日费用。
+
+### RAG 索引
+
+新闻按「标题 + 正文」切成 300–500 字的块（重叠 50–100 字，按句切分），写入 `data/rag_index.sqlite3`。缓存刷新（`refresh.run_incremental_refresh` / `run_full_refresh`）传入 `rag_store` 与 `embedder` 后会自动增量入库，按归一化链接去重，内容未变的新闻不重复嵌入。
+
+```bash
+# 从快照 / 缓存构建索引（默认使用本地 BGE-M3，需 pip install sentence-transformers）
+python -m rag.index --jsonl data/gold_candidates.jsonl
+python -m rag.index --cache data/news_cache.csv
+
+# 无模型环境用确定性 fake embedder（仅测试）
+RAG_EMBEDDER=fake python -m rag.index --jsonl data/gold_candidates.jsonl
+```
+
+- `RAG_EMBEDDER`：`bge-m3`（默认）或 `fake`。CI 用 fake，不下载模型。
+- 存储为单文件 SQLite，含向量 BLOB 与 FTS5 trigram 关键词表。
+
+混合检索（`rag.retrieve.HybridRetriever`）：向量 top 20 + FTS5/BM25 top 20 → RRF 融合（k=60）取 top 10 → rerank 取 top 5，支持 `sector` / `date_from` / `date_to` 过滤，先过滤再检索。
+
+```python
+from rag.embed import get_embedder
+from rag.retrieve import HybridRetriever
+from rag.store import RagStore
+
+with RagStore() as store:
+    hits = HybridRetriever(store, get_embedder()).search(
+        "半导体设备订单", sector="半导体芯片", limit=5
+    )
+```
+
+- `RAG_RERANKER`：`identity`（默认，不加载模型）或 `bge`（bge-reranker 交叉编码器，需 `sentence-transformers`）。
+- 查询不做 LLM 改写（先做无改写基线）；关键词侧两字查询自动退回 LIKE 子串匹配。
+- Agent 接入：`search_news` 已注册为 Executor 可调用工具（白名单内），返回带链接的片段；
+  日报生成会把命中片段编号后交给 `compose_digest`，要求按 `[n]` 标注引用并返回 `citations`，推送时附来源链接，同时写入 trace 的 `retrieval` / `citations` 字段。
+
+检索评测：`data/retrieval_eval.jsonl`（64 条，按板块分层，`expected_news_keys` 为归一化链接）。
+
+```bash
+python -m agent.eval retrieval --eval data/retrieval_eval.jsonl --embedder fake
+python -m agent.eval gate --gold data/gold_set.jsonl --min-samples 0 \
+    --min-recall-at-5 0.70 --min-retrieval-samples 50 --embedder fake
+```
+
+- 检索门禁指标：`Recall@5`、`MRR`、命中率（按板块拆解）；CI 用 fake embedder，不下载模型。
+- 另有 [11 条自然语言查询](data/retrieval_eval_natural.jsonl)，Fake Recall@5 下限 0.60；BGE-M3 本地实测 0.939，仅适用于该小样本。
+- 引用正确率（规则）：`python -m agent.eval citation-smoke` 在常规 CI 校验日报中的 `[n]`、片段和来源链，不判断论断是否被支持。`citation-audit` 可导出真实日报的句子、证据和空白人工评审字段。
+- `no-rag` 消融档：执行器白名单去掉 `search_news`，日报不传检索片段，其余与 `full` 相同。
+
+### 检索缓存与性能测量
+
+默认 `RAG_CACHE_MODE=exact`：同一检索器内复用去除首尾空白后相同的查询；`off` 禁用，`semantic` 额外启用受限的语义近重复匹配。缓存是进程内 LRU，不跨定时任务进程；默认 `RAG_CACHE_CAPACITY=256`、`RAG_CACHE_TTL=300`（秒）、`RAG_CACHE_THRESHOLD=0.97`（余弦）。索引写入、检索模型变化时失效，过滤条件、返回条数和候选池大小隔离。`RAG_COMPACT_CONTEXT=1` 可试用压缩后的 Executor 检索上下文，默认关闭，日报仍使用原始片段。
+
+```bash
+python -m agent.bench_rag  # 内存 fake 索引，验证流程
+HF_HOME="$PWD/.hf_cache" HF_HUB_OFFLINE=1 RAG_RERANKER=identity \
+  python -m agent.bench_rag --index data/rag_index.sqlite3  # 已有 BGE-M3 索引与本地权重
+python -m agent.metrics --trace "$trace" --pipeline full
+```
+
+本地 BGE-M3 单轮对照中，64 条完全重复查询的热缓存检索 P95 为 0.029 ms，无缓存为 30.505 ms，Top 5 不变。近重复组 L2 命中 20/64，11 条排序或结果有变化，故默认只开 L1。该结果不是线上命中率或整条 Agent 的加速比。详见 [评测报告 §15](docs/EVAL.md)。
+
 ## 测试
 
 ```bash
@@ -306,6 +379,11 @@ stock_news/
 ├── time_utils.py           # 时区处理
 ├── requirements.txt
 ├── constraints.txt         # 依赖版本约束
+├── rag/
+│   ├── chunk.py            # 标题+正文按句切块（300–500 字，重叠 50–100）
+│   ├── embed.py            # Embedder 接口：BGE-M3 / 测试用 FakeEmbedder
+│   ├── store.py            # SQLite 索引：增量入库、向量检索、FTS5 关键词表
+│   └── index.py            # 从缓存 / JSONL 建索引的命令行入口
 ├── agent/
 │   ├── graph.py            # Planner → ReAct → Critic 主循环
 │   ├── prompts.py          # 各阶段提示词
@@ -320,6 +398,7 @@ stock_news/
 │   ├── classify.py         # classify_news
 │   ├── analyze.py          # analyze_sentiment / rank_news
 │   ├── history.py          # search_history
+│   ├── search_news.py      # search_news（RAG 混合检索）
 │   ├── dedupe.py           # 去重辅助
 │   ├── digest.py           # compose_digest
 │   └── push.py             # push_telegram
