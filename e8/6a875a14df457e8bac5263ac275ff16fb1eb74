@@ -1,0 +1,262 @@
+tools/digest.py
+  s_be8eba2bb2e93d::t_606b4b76ec9f57 23-25,31,34-41,43
+digest.py
+  s_be8eba2bb2e93d::t_5fe471292f12bc 5,19-25,64-132
+tests/test_rag_retrieve.py
+  s_be8eba2bb2e93d::t_509f8f976136e5 1-6,8,25-81,84-200
+  s_be8eba2bb2e93d::t_6f5687d302c2f8 82-83
+  s_be8eba2bb2e93d::t_2d354179912cd3 7,9-24
+agent/compare_runs.py
+  s_1975fdee23d23e::t_3ec62bc5e3dafb 36
+  s_1975fdee23d23e::t_113edad176bef5 76-79
+  s_1975fdee23d23e::t_652dd9f63ec3a1 80-81
+  s_1975fdee23d23e::t_33d6839be71377 1-4,6-17,23-29,32-35,37-75,82-90
+  s_1975fdee23d23e::t_3a0bfe3affe407 30-31
+  s_1975fdee23d23e::t_1b8ef73caf349d 5
+  s_1975fdee23d23e::t_51cbf9ee013061 18-22
+rag/retrieve.py
+  s_1975fdee23d23e::t_e40f989934e623 9-10,12-14
+  s_1975fdee23d23e::t_ca56dc8ade3b9e 160
+  s_be8eba2bb2e93d::t_2b0ef5522b414f 101-104,112-124
+  s_1975fdee23d23e::t_34732ab89175f6 139-151
+  s_1975fdee23d23e::t_0bc11a83a206a3 230-231
+  s_be8eba2bb2e93d::t_4801ef82cd301e 1-8,11,15-100,105-111,125-138,152-159,161-177,190,222-229,232
+  s_1975fdee23d23e::t_fe6ac689ffbd4f 178-189,191-221
+llm_provider.py
+  s_be8eba2bb2e93d::t_fe62d00c9a4248 130
+  s_be8eba2bb2e93d::t_c0fc80b53891b5 190-192
+  s_be8eba2bb2e93d::t_9ec65f79021d15 149
+  s_be8eba2bb2e93d::t_0882fcfadf74bd 398-403
+  s_be8eba2bb2e93d::t_11c97a429c40a3 97,101
+  s_be8eba2bb2e93d::t_d6b8261cc55519 52-76
+  s_be8eba2bb2e93d::t_e7977426a6f66e 215,217,220-221,225-245,247-250,252-269,274-298
+  s_be8eba2bb2e93d::t_5417251d22793d 204
+  s_be8eba2bb2e93d::t_138d6b26706f06 343
+  s_be8eba2bb2e93d::t_a33314d2cc3eeb 393-397,404-413
+  s_be8eba2bb2e93d::t_bd542abb75b543 51
+  s_be8eba2bb2e93d::t_a5b2f3e4576e61 299
+agent/prompts.py
+  s_be8eba2bb2e93d::t_baee9be46f7124 16-17,59-60
+  s_1975fdee23d23e::t_11b58b4b2631c5 69-88
+  s_1975fdee23d23e::t_ff2fc3957070e5 90-91
+tests/test_rag_embed.py
+  s_be8eba2bb2e93d::t_bc734a1ed08ea0 1-58
+rag/embed.py
+  s_be8eba2bb2e93d::t_d2ea95f397fe74 1-114
+tests/test_rag_chunk.py
+  s_be8eba2bb2e93d::t_6c0100e156af7b 1-132
+tests/test_eval.py
+  s_be8eba2bb2e93d::t_40c61293571865 825
+  s_6669bd8f5e4821::t_937c1e1f0a1315 769
+  s_6669bd8f5e4821::t_bf9cec389979f4 665-666
+  s_6669bd8f5e4821::t_501d7491369353 761-762
+  s_6669bd8f5e4821::t_c97d47d1b4908d 688-760,763-768,770-789
+  s_be8eba2bb2e93d::t_77bb87e411b943 609-664,667-687,790-794,797,803-808,826-829
+  s_be8eba2bb2e93d::t_42b0f5b05fc722 795-796,798-802
+  s_6669bd8f5e4821::t_671323a6b80709 809-824
+agent/graph.py
+  s_be8eba2bb2e93d::t_e3003093d141f8 161-168
+  s_be8eba2bb2e93d::t_a9a503ee44ec48 616
+  s_be8eba2bb2e93d::t_9fb263625222d3 51-52,142-143,169-171,179
+  s_1975fdee23d23e::t_4c71dd72042f79 570
+  s_be8eba2bb2e93d::t_521cd82b11ab1a 63,67,277,281,432,502,556-558,682-684,743
+  s_1975fdee23d23e::t_60a96319d878d3 73-80,116,223,228-231,251,260-263,433,447,449,514,540,575-576,635,688-690,695-697,734-737
+  s_1975fdee23d23e::t_128efda7638020 623,636
+  s_1975fdee23d23e::t_e8b21fb3e9183b 513,515-518
+  s_be8eba2bb2e93d::t_baee9be46f7124 33
+  s_be8eba2bb2e93d::t_593165ada70747 34-35
+  s_1975fdee23d23e::t_00326c8d029480 6
+  s_1975fdee23d23e::t_f19291a94fab14 738
+  s_be8eba2bb2e93d::t_162f2c5b4f3894 336-411,445-446,493,511-512,626,687,693,698-700,704-705,740,742,754-755
+  s_1975fdee23d23e::t_fb1c542747a179 661
+  s_1975fdee23d23e::t_456ff638d1dce9 412-424
+  s_1975fdee23d23e::t_f751e2ceb16c7f 18,456,463-464,466-470,574,620-622,624,685-686,741
+  s_1975fdee23d23e::t_05acaef1eb6a96 618
+  s_be8eba2bb2e93d::t_5701e8e654ee80 644-649
+  s_be8eba2bb2e93d::t_1cc51de74ea059 85-90,93-98,102-115
+  s_be8eba2bb2e93d::t_5fd34e19d1cbd0 707
+  s_be8eba2bb2e93d::t_2d73e3510c0306 728-733,739
+  s_be8eba2bb2e93d::t_818109be94c206 572
+  s_1975fdee23d23e::t_931b278064639c 69-72
+README.md
+  s_be8eba2bb2e93d::t_9a2c76c80ba2f1 280-296
+  s_1975fdee23d23e::t_161eefa1386993 313-325
+  s_1975fdee23d23e::t_009e5144070822 262-263
+  s_be8eba2bb2e93d::t_49863acdb71f38 297-298,401
+  s_be8eba2bb2e93d::t_c971c1f1ea4b61 382-386
+  s_be8eba2bb2e93d::t_a63d48cc8aa930 300-308,311-312
+  s_1975fdee23d23e::t_c892e267babc75 309-310
+  s_be8eba2bb2e93d::t_13cecc9899bffa 253-261,265
+  s_1975fdee23d23e::t_75550d054cc106 264
+  s_be8eba2bb2e93d::t_d9220fb5f5a445 266-279,299
+tests/test_rag_integration.py
+  s_be8eba2bb2e93d::t_ae463b9803bd31 105-129
+  s_be8eba2bb2e93d::t_7ed5a7937e4096 23,25-27
+  s_be8eba2bb2e93d::t_44edaaab35c541 38
+  s_be8eba2bb2e93d::t_cbd55e23ad1181 1-22,24,28-37,39-104
+data/model_prices.json
+  s_be8eba2bb2e93d::t_07489951a50a2b 1-9
+rag/__init__.py
+  s_be8eba2bb2e93d::t_0209b1f2bd1a57 12,17,21-22,27,29
+  s_be8eba2bb2e93d::t_a541c05140b159 1-11,13-16,18-20,23-26,28,30
+data/retrieval_eval.jsonl
+  s_be8eba2bb2e93d::t_08ec0e2050f3f7 1-64
+rag/chunk.py
+  s_be8eba2bb2e93d::t_65032386f53ba5 1-23,26-60,68-69,72,79,81,88,108-134,136-138,143-158
+  s_be8eba2bb2e93d::t_d35f3690700d14 24-25,61-67,70-71,73-78,80,82-87,89-107,135
+  s_be8eba2bb2e93d::t_5f2e6473a92e21 139-142
+tests/test_rag_cache.py
+  s_1975fdee23d23e::t_3b561947a81f20 1-101
+tools/search_news.py
+  s_be8eba2bb2e93d::t_0ad8ce388509b2 1-81
+tools/schemas.py
+  s_be8eba2bb2e93d::t_283e2f17c26b55 65-77
+  s_be8eba2bb2e93d::t_3e5d16fb9e2e74 87,94-97
+  s_be8eba2bb2e93d::t_eb7a6b0d6d02f4 98
+data/citation_smoke_candidates.jsonl
+  s_6669bd8f5e4821::t_c1739960f5d7d0 2,4
+  s_6669bd8f5e4821::t_e47dfcdfdb94c9 1,3
+agent/bench_search_tokens.py
+  s_1975fdee23d23e::t_57441d0ee9ba0c 1-55
+tests/test_agent.py
+  s_1975fdee23d23e::t_39de5bc2b41845 795-798
+  s_1975fdee23d23e::t_05a2e33f6fc244 804-829
+  s_be8eba2bb2e93d::t_311bae2798c079 716-794,799-801
+  s_be8eba2bb2e93d::t_61a52ffb64cc62 575-595,606-639,667-676,680-681,683-715
+  s_be8eba2bb2e93d::t_3ab7ed9d488901 677-679,682
+  s_be8eba2bb2e93d::t_6d0540d8b2bacd 871
+  s_be8eba2bb2e93d::t_42b0f5b05fc722 872
+  s_be8eba2bb2e93d::t_49c925a23de38c 596-605
+  s_be8eba2bb2e93d::t_77bb87e411b943 802-803,830-870,873-887
+  s_1975fdee23d23e::t_15aea328610e2c 640-666
+docs/RAG阶段验收与交接.md
+  s_1975fdee23d23e::t_28129d61a1d717 145-148
+  s_1975fdee23d23e::t_812a8ceb0186d9 1-8,10-144,149-161
+  s_1975fdee23d23e::t_fb98a1a3f1a1fa 9
+tools/__init__.py
+  s_be8eba2bb2e93d::t_baee9be46f7124 18,28,39,76
+tests/conftest.py
+  s_be8eba2bb2e93d::t_6e09d9c739f634 1-9
+.github/workflows/ci.yml
+  s_6669bd8f5e4821::t_eeedd99f1a2410 34-36
+  s_6669bd8f5e4821::t_b499c3991041fd 37-40,42-45
+  s_be8eba2bb2e93d::t_99f561be14d99c 33,41,46
+rag/index.py
+  s_be8eba2bb2e93d::t_0ec19d2cf51c87 55-77,80-84,87-92
+  s_be8eba2bb2e93d::t_def882ab75593e 1-54
+  s_be8eba2bb2e93d::t_30d2754645d261 78-79,85-86
+.gitignore
+  s_be8eba2bb2e93d::t_c42c2ad29da82a 16
+  s_be8eba2bb2e93d::t_c971c1f1ea4b61 15
+  s_be8eba2bb2e93d::t_c19395c01a24e8 17
+tests/test_metrics.py
+  s_1975fdee23d23e::t_c5e910ca46bd34 118-130
+  s_be8eba2bb2e93d::t_ca3b311a228e9d 210,212-214
+  s_be8eba2bb2e93d::t_a92dc8ee37d66f 1-117,131-209,211,215-221
+docs/EVAL.md
+  s_be8eba2bb2e93d::t_396387d3e97ec0 463,465-487
+  s_be8eba2bb2e93d::t_237a9b9f0e0316 532-541
+  s_be8eba2bb2e93d::t_a63d48cc8aa930 488-507,509,511,517,528-531
+  s_be8eba2bb2e93d::t_42a108e0f6cdab 508,510,512-516,518-527
+  s_1975fdee23d23e::t_c309cadc54128a 621
+  s_1975fdee23d23e::t_f40ef924ecdd8a 567
+  s_1975fdee23d23e::t_0ed4e1530e0b2d 611-620,622-623
+  s_1975fdee23d23e::t_7ab5f122ec166b 571-585
+  s_1975fdee23d23e::t_d629f6f47ca905 586-610
+  s_be8eba2bb2e93d::t_cdb87bc43a2e01 442-462,464
+  s_1975fdee23d23e::t_88fbd1515f7242 542-566,568-570
+tests/test_llm_provider.py
+  s_be8eba2bb2e93d::t_014628746be57b 63-64
+  s_be8eba2bb2e93d::t_0e6e659230b6d8 307-416,431-439
+  s_be8eba2bb2e93d::t_d256143c4fa131 417-430
+  s_be8eba2bb2e93d::t_8bc922f45280b4 38-42
+tests/test_search_news.py
+  s_be8eba2bb2e93d::t_0391b897948871 1-108,110-154
+  s_be8eba2bb2e93d::t_7d4513acf14476 109
+agent/eval.py
+  s_6669bd8f5e4821::t_b9027f94b58032 807-809,813,819-821,823
+  s_6669bd8f5e4821::t_cb6e82cfce81d0 860
+  s_be8eba2bb2e93d::t_f998db86a09ddd 982-1002,1044-1054,1089,1092-1093,1103,1105-1123
+  s_6669bd8f5e4821::t_272dbc9d01e0ec 1003-1011
+  s_6669bd8f5e4821::t_561bb5283ce535 914
+  s_6669bd8f5e4821::t_9dab34ba515bd6 936-938,944-948
+  s_6669bd8f5e4821::t_a5e7e20411dd90 1104
+  s_6669bd8f5e4821::t_71110ed866ba02 719-724,726-738,740,742,744-745,748-752,754-764,767,774,776-806,810-812,814-818,822,824-847,852-853
+  s_6669bd8f5e4821::t_e357911415399f 725
+  s_be8eba2bb2e93d::t_846fd541c23357 17,612-718,739,741,743,753,765-766,768-773,775,854-859,861-913,915-935,939-943,949
+  s_6669bd8f5e4821::t_51fd93402268eb 1055,1057-1086
+  s_6669bd8f5e4821::t_8ed8d15b59fd98 848
+  s_6669bd8f5e4821::t_279e72655ca631 849-851
+  s_6669bd8f5e4821::t_bac5c50fb697d4 746-747
+  s_1975fdee23d23e::t_1e29e04a8771ba 950-951,1056
+tests/test_rag_store.py
+  s_be8eba2bb2e93d::t_5d4074500e2609 1-205
+agent/run_agent.py
+  s_1975fdee23d23e::t_0ac359a1910ad3 45-46
+  s_1975fdee23d23e::t_d4df6c5d601250 93
+tests/test_compare_runs.py
+  s_1975fdee23d23e::t_25f8f41d772c36 1-32
+data/retrieval_eval_natural.jsonl
+  s_6669bd8f5e4821::t_cc1c4a7da3cbe8 1-11
+refresh.py
+  s_be8eba2bb2e93d::t_f4a3c6b619ab7a 258-259
+  s_be8eba2bb2e93d::t_68fb62df791715 166-184,191-193
+  s_be8eba2bb2e93d::t_9c6a235f3b9251 303
+  s_be8eba2bb2e93d::t_f25a3be56e2d1f 239
+tests/test_tools.py
+  s_be8eba2bb2e93d::t_0391b897948871 233-235
+rag/cache.py
+  s_1975fdee23d23e::t_5bd1b640287c8c 1-86
+agent/metrics.py
+  s_1975fdee23d23e::t_767ed995d510f2 124-137
+  s_be8eba2bb2e93d::t_aecc0bba07f73f 370
+  s_be8eba2bb2e93d::t_d840f7e399b448 223-229
+  s_1975fdee23d23e::t_7876d30310068f 390-403
+  s_1975fdee23d23e::t_c9833de20eaa97 138-160
+  s_be8eba2bb2e93d::t_af30e74716ee74 294-295
+  s_1975fdee23d23e::t_2574ef13e839ce 245,247-248
+  s_1975fdee23d23e::t_b39a2b74ca282e 290-291
+  s_be8eba2bb2e93d::t_bd53e7f6a42fc6 1-123,161-222,230-243,246,256-289,292-293,296-369,371-373,404-436
+  s_1975fdee23d23e::t_f4b6535eb9c333 374-389
+  s_1975fdee23d23e::t_b7d03b7d149964 244,249-255
+agent/bench_rag.py
+  s_1975fdee23d23e::t_f5899d835eb112 1-14,17,19-21,30,35-60
+  s_1975fdee23d23e::t_d8a641bea512a4 15-16,18,22-29,31-34
+rag/store.py
+  s_be8eba2bb2e93d::t_7f1295d1cab727 1-55,57-264,269-334,349-351,389-390,394
+  s_1975fdee23d23e::t_c8eda2d8e26d8d 265-268
+  s_be8eba2bb2e93d::t_d7b1479a2e3cd8 56
+  s_be8eba2bb2e93d::t_532aa68885a73c 335-348,352-388,391-393,395-408
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.5",
+  "base_commit_sha": "e86a875a14df457e8bac5263ac275ff16fb1eb74",
+  "prompts": {},
+  "sessions": {
+    "s_1975fdee23d23e": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-d38820dd-2e5f-41d2-8a38-3dfd473f0265",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    },
+    "s_6669bd8f5e4821": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "2bc8cb72-07e6-4153-ac8f-d08a6e7d4eb9",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    },
+    "s_be8eba2bb2e93d": {
+      "agent_id": {
+        "tool": "TYWork",
+        "id": "session-ec30eef7-abdb-4ae2-a6f2-4183b186dca6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "wangyijie3 <wangyijie3@yiche.com>"
+    }
+  }
+}
