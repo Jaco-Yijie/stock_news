@@ -276,6 +276,9 @@ python -m rag.index --cache data/news_cache.csv
 RAG_EMBEDDER=fake python -m rag.index --jsonl data/gold_candidates.jsonl
 ```
 
+已建库或显式设置 `RAG_EMBEDDER` 时，页面增量、全量刷新和定时任务在保存新闻后增量更新本地索引。删除的新闻仍保留为历史。索引异常会告警，修复模型或目录权限后可重新刷新。评测请用独立索引，避免混入实时新闻。
+
+
 - `RAG_EMBEDDER`：`bge-m3`（默认）或 `fake`。CI 用 fake，不下载模型。
 - 存储为单文件 SQLite，含向量 BLOB 与 FTS5 trigram 关键词表。
 
@@ -292,6 +295,7 @@ with RagStore() as store:
     )
 ```
 
+- `RAG_BGE_M3_PATH`：可选，指向完整的本地 BGE-M3 目录，例如 `$PWD/.hf_cache/bge-m3`。指定后只加载本地文件，索引模型标识仍为 BAAI/bge-m3，请勿指向其他模型。
 - `RAG_RERANKER`：`identity`（默认，不加载模型）或 `bge`（bge-reranker 交叉编码器，需 `sentence-transformers`）。
 - 查询不做 LLM 改写（先做无改写基线）；关键词侧两字查询自动退回 LIKE 子串匹配。
 - Agent 接入：`search_news` 已注册为 Executor 可调用工具（白名单内），返回带链接的片段；

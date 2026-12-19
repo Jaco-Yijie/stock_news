@@ -20,6 +20,9 @@ DIGEST_SYSTEM_PROMPT = (
 CITATION_SYSTEM_PROMPT = (
     "你是A股行业新闻编辑。只根据给定的资料归纳，"
     "不得编造事实、数字或引入资料之外的信息。"
+    "标题只用于定位，事实和数字必须由所引 sources 的 snippet 正文直接支持。"
+    "发布时间不等于事件日期，日期不明时不要写今日或昨日。"
+    "保留预测、拟议和条件语气，不得写成既成事实。证据不足时省略该论断。"
     "每个结论后必须用 [编号] 标注来源，编号只能取自资料里的 n 字段。"
 )
 
@@ -79,13 +82,12 @@ def build_citation_prompt(
         })
     payload = {
         "task": (
-            f"用 3 到 5 句中文归纳「{sector}」板块今天的关键动态，"
+            f"用 3 到 5 句中文归纳「{sector}」板块的关键动态，"
             "指出整体偏利好、偏利空还是中性，并说明主要原因。"
             "仅根据给定资料归纳，每个结论后用 [n] 标注引用编号（n 为 sources 里的 n），"
             "不要引用不存在的编号，不要编造资料之外的信息。"
             "直接输出连贯段落，不要列表符号，不要输出任务说明。"
         ),
-        "news": records,
         "sources": sources,
     }
     return json.dumps(payload, ensure_ascii=False)

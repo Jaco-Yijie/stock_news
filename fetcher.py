@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import json
 import re
 import time
@@ -9,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from html import unescape
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -43,6 +44,19 @@ from sectors import EVENT_TO_SECTORS, EXTERNAL_EVENTS, SECTORS
 
 DEFAULT_TIMEOUT = 10
 MAX_FETCH_WORKERS = 8
+_SOURCE_SLOTS = BoundedSemaphore(MAX_FETCH_WORKERS)
+
+
+def _limited_fetch(fn, *args, **kwargs):
+    # 在实际请求线程中持有名额，外层等待超时不会提前释放。
+    if not _SOURCE_SLOTS.acquire(timeout=DEFAULT_TIMEOUT):
+        raise TimeoutError("数据源并发名额等待超时")
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _SOURCE_SLOTS.release()
+
+
 AKSHARE_FAILURE_THRESHOLD = 3
 AKSHARE_SKIP_SECONDS = 600
 EASTMONEY_SEARCH_URL = "https://search-api-web.eastmoney.com/search/jsonp"
@@ -253,6 +267,16 @@ def _column_values(df: pd.DataFrame, column: str) -> list[Any]:
     return [""] * len(df)
 
 
+filter_log = logging.getLogger("stock_news.filters")
+PENDING_REVIEW = "【LLM 待复核】"
+
+
+def news_fingerprint(row) -> str:
+    link = _clean_text(row.get("原文链接", row.get("link")))
+    value = link or _clean_text(row.get("标题", row.get("title")))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
 def deduplicate_news(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
@@ -273,17 +297,19 @@ def deduplicate_news(df: pd.DataFrame) -> pd.DataFrame:
         title_key = title_keys[position]
         content_key = content_keys[position]
 
-        is_duplicate = False
+        duplicate = ""
         if link_key and link_key in seen_links:
-            is_duplicate = True
+            duplicate = "link"
         elif title_key and title_key in seen_titles:
-            is_duplicate = True
+            duplicate = "title"
         elif content_key and content_key in seen_contents:
-            is_duplicate = True
+            duplicate = "content"
         elif _is_similar_title(title_key, kept_titles):
-            is_duplicate = True
+            duplicate = "similar_title"
 
-        if is_duplicate:
+        if duplicate:
+            if filter_log.isEnabledFor(logging.INFO):
+                filter_log.info("%s duplicate_%s", news_fingerprint(sorted_df.iloc[position]), duplicate)
             continue
 
         kept_positions.append(position)
@@ -359,7 +385,7 @@ def _fetch_from_akshare(keyword: str, timeout: int = DEFAULT_TIMEOUT) -> pd.Data
 
     with _akshare_regex_compat():
         executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(ak.stock_news_em, symbol=keyword)
+        future = executor.submit(_limited_fetch, ak.stock_news_em, symbol=keyword)
         try:
             raw_df = future.result(timeout=timeout)
         except FutureTimeoutError as exc:
@@ -484,8 +510,8 @@ def _fetch_from_eastmoney(keyword: str, timeout: int = DEFAULT_TIMEOUT) -> pd.Da
 
     for params in _eastmoney_param_variants(keyword):
         try:
-            response = requests.get(
-                EASTMONEY_SEARCH_URL,
+            response = _limited_fetch(
+                requests.get, EASTMONEY_SEARCH_URL,
                 params=params,
                 headers=headers,
                 timeout=timeout,
@@ -616,7 +642,7 @@ def _fetch_stream_frame(
             raise RuntimeError(f"akshare 缺少 {akshare_fn_name} 接口")
         with _akshare_regex_compat():
             executor = ThreadPoolExecutor(max_workers=1)
-            future = executor.submit(fetch_fn)
+            future = executor.submit(_limited_fetch, fetch_fn)
             try:
                 raw_df = future.result(timeout=timeout)
             finally:
@@ -821,7 +847,12 @@ def annotate_external_event_news(
 
     metadata = build_event_metadata(event_category, event_to_sectors)
     for column, value in metadata.items():
-        frame[column] = value
+        if column == "reason" and column in frame:
+            pending = frame[column].fillna("").astype(str).str.startswith(PENDING_REVIEW)
+            frame[column] = value
+            frame.loc[pending, column] = PENDING_REVIEW + value
+        else:
+            frame[column] = value
     return frame
 
 
@@ -838,9 +869,11 @@ def filter_external_event_news(
         llm_cache = DEFAULT_LLM_VALIDATION_CACHE
 
     kept_positions: list[int] = []
+    reasons = []
     for position, news in enumerate(news_df.to_dict("records")):
         classification = classify_news_item(news, event_category, event_rules)
         if not classification.matched:
+            filter_log.info("%s rule_miss %s", news_fingerprint(news), event_category)
             continue
 
         validation = validate_classification_with_llm(
@@ -851,15 +884,28 @@ def filter_external_event_news(
             cache=llm_cache,
         )
         if not validation.should_keep:
+            filter_log.info("%s verifier_rejected %s", news_fingerprint(news), event_category)
             continue
         if validation.category and validation.category != event_category:
+            filter_log.info("%s category_mismatch %s", news_fingerprint(news), event_category)
             continue
+
+        reason = _clean_text(news.get("reason"))
+        if validation.pending_review:
+            filter_log.info("%s pending_review %s", news_fingerprint(news), event_category)
+            reason = PENDING_REVIEW + reason.removeprefix(PENDING_REVIEW)
+        elif llm_verifier is not None:
+            reason = reason.removeprefix(PENDING_REVIEW)
+        reasons.append(reason)
 
         kept_positions.append(position)
 
     if not kept_positions:
         return _empty_news_frame()
-    return news_df.iloc[kept_positions].reset_index(drop=True)
+    kept = news_df.iloc[kept_positions].reset_index(drop=True)
+    if "reason" in kept or any(reasons):
+        kept["reason"] = reasons
+    return kept
 
 
 def fetch_external_event_news(

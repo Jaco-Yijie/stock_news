@@ -4,7 +4,8 @@ from __future__ import annotations
 from typing import Any
 
 import classifier
-from sectors import SECTORS
+from config_store import active_sectors, extract_sector_keywords
+from fetcher import high_risk_sector_rules
 
 from .schemas import ClassifyNewsInput
 
@@ -16,7 +17,7 @@ def classify_news(input: ClassifyNewsInput) -> dict[str, Any]:
     "llm_checked", "llm_kept"}。use_llm=True 且命中低置信度/高风险条件时，
     会用传入的 LLM verifier 复核；复核结果不保留则 matched=False。
     """
-    rules = SECTORS.get(input.sector)
+    rules = active_sectors().get(input.sector)
     if rules is None:
         return {
             "matched": False,
@@ -29,7 +30,9 @@ def classify_news(input: ClassifyNewsInput) -> dict[str, Any]:
         }
 
     news = {"标题": input.title, "新闻内容": input.content}
-    result = classifier.classify_news_item(news, input.sector, list(rules))
+    keywords = high_risk_sector_rules(input.sector, rules) or extract_sector_keywords(rules)
+    result = classifier.classify_news_item(news, input.sector, keywords)
+    pending_review = False
 
     matched = result.matched
     llm_checked = False
@@ -41,8 +44,9 @@ def classify_news(input: ClassifyNewsInput) -> dict[str, Any]:
             validation = classifier.validate_classification_with_llm(
                 news, input.sector, result, verifier=input_llm_verifier
             )
-            llm_checked = True
-            llm_kept = validation.should_keep
+            pending_review = validation.pending_review
+            llm_checked = not pending_review
+            llm_kept = None if pending_review else validation.should_keep
             matched = validation.should_keep
             reason = validation.reason
 
@@ -52,6 +56,7 @@ def classify_news(input: ClassifyNewsInput) -> dict[str, Any]:
         "score": result.score,
         "matched_keywords": list(result.matched_keywords),
         "reason": reason,
+        "pending_review": pending_review,
         "llm_checked": llm_checked,
         "llm_kept": llm_kept,
     }

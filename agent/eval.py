@@ -739,10 +739,15 @@ def _has_link(snippet: dict[str, Any]) -> bool:
 def evaluate_citations(trace: Any) -> dict[str, Any]:
     """校验标记和来源表的结构一致性，不判断片段是否支持结论。"""
     records = trace.values() if isinstance(trace, dict) else trace
+    missing_digests = 0
     sectors = uncited = markers = valid_markers = citations = grounded = missing = 0
     for record in records:
         digest, snippets, cited = _citation_fields(record)
         numbers = [int(raw) for raw in _CITATION_MARKER.findall(digest)]
+        if (not digest.strip() and not record.get("decisions_only")
+                and record.get("pipeline") != "rules"
+                and (record.get("kept") or record.get("kept_items") or record.get("digest_llm_call_log"))):
+            missing_digests += 1
         sectors += bool(digest.strip())
         uncited += bool(digest.strip() and not numbers)
         markers += len(numbers)
@@ -765,6 +770,7 @@ def evaluate_citations(trace: Any) -> dict[str, Any]:
     return {
         "sectors": sectors,
         "uncited_sectors": uncited,
+        "missing_digests": missing_digests,
         "markers": markers,
         "valid_markers": valid_markers,
         "citation_precision": (valid_markers / markers) if markers else None,
@@ -818,7 +824,8 @@ def run_offline_citation_smoke(path: str | Path) -> list[dict[str, Any]]:
             sources = payload.get("sources") or []
             if [s.get("n") for s in sources] != [1, 2] or not all(s.get("snippet") for s in sources):
                 raise ValueError("日报提示未收到两条编号的检索片段")
-            if {s.get("title") for s in sources} != {item["title"] for item in payload["news"]}:
+            titles = {s.get("title") for s in sources}
+            if not any(titles == {item["标题"] for item in items} for items in candidates.values()):
                 raise ValueError("日报提示引用了夹具以外的新闻")
             return "离线演练：已收到第二条资料[2]。也已收到第一条资料[1]。"
 
@@ -935,7 +942,8 @@ def gate_citation_metrics(
     if precision is None:
         return [{"check": "citation_precision", "status": "fail", "detail": "无日报引用"}]
     issues = (result["citations"] - result["grounded_citations"]
-              + result["missing_citations"] + result["uncited_sectors"])
+              + result["missing_citations"] + result["uncited_sectors"]
+              + result.get("missing_digests", 0))
     return [{
         "check": "citation_precision",
         "actual": round(precision, 4),
@@ -945,7 +953,7 @@ def gate_citation_metrics(
         "check": "citation_sources",
         "actual": issues,
         "status": "fail" if issues else "pass",
-        "detail": "未标注日报、缺失或不匹配的来源条目数；要求为 0",
+        "detail": "缺失或未标注的日报、缺失或不匹配的来源条目数；要求为 0",
     }]
 
 

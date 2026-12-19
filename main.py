@@ -59,7 +59,7 @@ from news_store import (
     refilter_external_event_cache,
     save_cache,
 )
-from refresh import run_full_refresh, run_incremental_refresh
+from refresh import index_saved_cache, run_full_refresh, run_incremental_refresh
 from sectors import SECTORS as DEFAULT_SECTORS
 from time_utils import now_utc8_naive
 
@@ -1319,11 +1319,18 @@ def render_data_refresh_controls(
                         f"读取现有缓存失败，为避免误删数据本次未刷新：{outcome.read_error}"
                     )
                     st.stop()
+                if outcome.fetch_failed:
+                    st.error("本次增量抓取全部失败，已保留原缓存。")
+                    st.session_state.last_sector_warnings = outcome.sector_warnings
+                    st.session_state.last_external_warnings = outcome.event_warnings
+                    st.stop()
                 try:
                     save_cache(outcome.cache, base_cache=outcome.base_cache)
                 except Exception as exc:
                     st.error(f"缓存保存失败，本次抓取结果未持久化：{exc}")
                 else:
+                    if warning := index_saved_cache(outcome.cache):
+                        st.warning(warning)
                     _record_refresh_status(outcome.added_count)
                     st.session_state.last_sector_warnings = outcome.sector_warnings
                     st.session_state.last_external_warnings = outcome.event_warnings
@@ -1356,6 +1363,8 @@ def render_data_refresh_controls(
                     except Exception as exc:
                         st.error(f"缓存保存失败，本次抓取结果未持久化：{exc}")
                     else:
+                        if warning := index_saved_cache(outcome.cache):
+                            st.warning(warning)
                         _record_refresh_status(outcome.added_count)
                         st.session_state.last_sector_warnings = outcome.sector_warnings
                         st.session_state.last_external_warnings = outcome.event_warnings

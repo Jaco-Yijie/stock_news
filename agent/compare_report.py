@@ -28,6 +28,7 @@ class SectorCompare:
     tool_calls: int = 0
     llm_calls: int | None = None
     unavailable: str = ""
+    candidates: int = 0
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -88,6 +89,7 @@ def compare(date: str, trace_path: str, sectors: list[str]) -> list[SectorCompar
         record = trace.get(sector, {})
         row.agent_kept = record.get("agent_selected", record.get("kept_items", []))
         row.agent_fallback = bool(record.get("agent_fallback", False))
+        row.candidates = len(record.get("candidate_items") or [])
         row.tool_calls = len(record.get("tool_calls", []))
         row.llm_calls = record.get("llm_calls")
         if "candidate_items" not in record:
@@ -101,9 +103,21 @@ def compare(date: str, trace_path: str, sectors: list[str]) -> list[SectorCompar
     return results
 
 
+def execution_status(rows: list[SectorCompare]) -> str:
+    """验证同批候选中有走完模型路径的板块。"""
+    if any(row.unavailable for row in rows):
+        return "INVALID"
+    for row in rows:
+        if row.candidates and not row.agent_fallback and (row.llm_calls or 0) > 0:
+            return "PASS"
+    return "INVALID"
+
+
 def render_markdown(date: str, rows: list[SectorCompare]) -> str:
     lines = [
         f"# 新旧管线对比（{date}）",
+        "",
+        f"模型执行门禁：{execution_status(rows)}（需有同批候选、决策调用和非兜底路径）。",
         "",
         "两侧使用同一批候选，比较分类与复核后的去留，统计点在排序取前 10 条之前。",
         "",
@@ -162,7 +176,7 @@ def main() -> int:
         fh.write(md)
     with open(args.out_json, "w", encoding="utf-8") as fh:
         json.dump(
-            {"date": args.date, "sectors": [r.summary() for r in rows]},
+            {"date": args.date, "execution_status": execution_status(rows), "sectors": [r.summary() for r in rows]},
             fh, ensure_ascii=False, indent=2,
         )
     print(md)

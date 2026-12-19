@@ -82,7 +82,11 @@ class BGE_M3Embedder:
                 "缺少 sentence-transformers，无法加载 BGE-M3；"
                 "请安装 sentence-transformers，或设置 RAG_EMBEDDER=fake 仅用于测试"
             )
-        self._model = module.SentenceTransformer(self.model_name)
+        local_path = os.getenv("RAG_BGE_M3_PATH", "").strip()
+        if local_path and self.model_name == DEFAULT_MODEL_NAME:
+            self._model = module.SentenceTransformer(local_path, local_files_only=True)
+        else:
+            self._model = module.SentenceTransformer(self.model_name)
         return self._model
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:

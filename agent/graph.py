@@ -16,6 +16,8 @@ import pandas as pd
 from agent import prompts
 from fetcher import deduplicate_news
 from rag.retrieve import collect_searches
+from config_store import active_sectors, sector_snapshot
+from fetcher import news_fingerprint
 from tools import call_tool, tool_specs
 
 logger = logging.getLogger(__name__)
@@ -524,6 +526,7 @@ class AgentDecisionError(RuntimeError):
     pass
 
 
+@sector_snapshot()
 def run_agent(
     sectors: list[str],
     date: str,
@@ -557,6 +560,8 @@ def run_agent(
         EXECUTOR_ALLOWED_TOOLS_NO_RAG if pipeline == PIPELINE_NO_RAG else EXECUTOR_ALLOWED_TOOLS
     )
 
+    if candidates_by_sector is not None:
+        active_sectors(local_only=True)
     report = AgentReport(date=date)
     examples: dict[str, list[str]] = {}
     if use_llm:
@@ -586,8 +591,8 @@ def run_agent(
             if fetched.get("error"):
                 result.error = f"fetch: {fetched['error']}"
                 report.sectors.append(result)
-                if compare:
-                    report.trace.append({"sector": sector, "snapshot_error": "抓取失败"})
+                report.trace.append({"sector": sector, "snapshot_error": "抓取失败",
+                                     "pipeline": pipeline, "delivery": "skipped"})
                 continue
             items = fetched.get("items", [])
             result.fetched = len(items)
@@ -596,7 +601,9 @@ def run_agent(
             if fresh.get("error"):
                 result.error = f"filter_new_news: {fresh['error']}"
                 logger.warning("板块「%s」增量过滤失败，继续使用返回的候选新闻", sector)
-            candidates = fresh.get("items", [])
+            candidates = fresh.get("items", items if fresh.get("error") else [])
+        remaining = {news_fingerprint(item) for item in candidates}
+        seen = [key for item in items if (key := news_fingerprint(item)) not in remaining]
         result.after_dedupe = len(candidates)
         candidates = [
             {**item, "id": f"n{idx}", "title": item.get("标题") or "",
@@ -648,6 +655,7 @@ def run_agent(
             result.llm_model = getattr(llm, "model", None)
             result.llm_call_log = list(decision_llm.calls_log)
 
+        selected_ids = {item["id"] for item in result.kept}
         snapshot = {}
         if compare and fresh.get("error"):
             snapshot = {"snapshot_error": "增量过滤失败"}
@@ -658,6 +666,7 @@ def run_agent(
                 "rules_selected": _rules_snapshot(sector, candidates),
             }
 
+        ranking_failed = False
         decision_e2e_latency_ms = int((time.monotonic() - sector_started) * 1000)
         dedupe_removed: list[str] = []
         if result.kept and not decisions_only:
@@ -678,7 +687,12 @@ def run_agent(
                 item["analysis"] = sentiment.get("analysis", {})
                 analyzed.append(item)
             ranked = call_tool("rank_news", {"items": analyzed})
+            ranking_failed = bool(ranked.get("error"))
+            if ranking_failed:
+                result.error = "排序失败，按原顺序截取"
             result.kept = ranked.get("items", analyzed)[:10]
+
+        if result.kept and not decisions_only and pipeline != PIPELINE_RULES:
             if pipeline == PIPELINE_NO_RAG:
                 snippets = []
             else:
@@ -703,6 +717,25 @@ def run_agent(
                 report.digests[sector] = text
                 if result.citations:
                     report.citations[sector] = result.citations
+            else:
+                result.error = "日报生成失败或内容为空"
+
+        final_ids = {item["id"] for item in result.kept}
+        rejected = "rule_miss" if result.agent_fallback else "agent_rejected"
+        dispositions = []
+        for item in candidates:
+            key = item["id"]
+            if key in final_ids:
+                stage = "pending_review" if item.get("pending_review") else "selected"
+            elif key in dedupe_removed:
+                stage = "duplicate"
+            elif key in selected_ids:
+                stage = "outside_top10"
+            elif key in critic_removed:
+                stage = "critic_rejected"
+            else:
+                stage = rejected
+            dispositions.append({"id": key, "stage": stage, "fingerprint": news_fingerprint(item)})
 
         result.e2e_latency_ms = int((time.monotonic() - sector_started) * 1000)
         report.sectors.append(result)
@@ -713,6 +746,15 @@ def run_agent(
                 "replay": replayed is not None,
                 "fetched": result.fetched,
                 "after_dedupe": result.after_dedupe,
+                "seen_fingerprints": seen,
+                "incremental_removed": result.fetched - result.after_dedupe,
+                "incremental_failed": bool(fresh.get("error")),
+                "classified": len(selected_ids),
+                "truncated": len((selected_ids - final_ids).difference(dedupe_removed)),
+                "dispositions": dispositions,
+                "ranking_failed": ranking_failed,
+                "digest_ready": sector in report.digests,
+                "delivery": "skipped" if push else "not_requested",
                 "kept": len(result.kept),
                 "kept_items": [_trace_item(item) for item in result.kept],
                 "agent_fallback": result.agent_fallback,
@@ -766,7 +808,10 @@ def run_agent(
                 ],
             },
         )
-        report.pushed = not pushed.get("error")
+        report.pushed = bool(pushed.get("sent", pushed.get("ok"))) and not pushed.get("error")
+        for record in report.trace:
+            if record.get("digest_ready"):
+                record["delivery"] = "sent" if report.pushed else "failed"
 
     return report
 
@@ -802,9 +847,14 @@ def _rule_fallback(result: SectorResult, candidates: list[dict[str, Any]], reaso
     for item in candidates:
         classified = call_tool(
             "classify_news",
-            {"title": item.get("title", ""), "sector": result.sector, "use_llm": False},
+            {"title": item.get("title", ""), "content": item.get("summary", ""),
+             "sector": result.sector, "use_llm": False},
         )
-        if classified.get("matched"):
+        if classified.get("error"):
+            result.error = "规则兜底失败，保留候选待复核"
+            item["pending_review"] = True
+            kept.append(item)
+        elif classified.get("matched"):
             kept.append(item)
     result.kept = kept
     result.agent_fallback = True

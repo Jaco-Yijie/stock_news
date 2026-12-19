@@ -275,7 +275,7 @@ def test_invalid_cache_item_is_ignored() -> None:
     assert calls == 1
 
 
-def test_invalid_llm_json_downgrades_to_drop() -> None:
+def test_invalid_llm_json_downgrades_to_pending() -> None:
     news = _news("美元 利率走势分化")
     result = classify_news_item(news, "美联储/利率", EVENT_RULES["美联储/利率"])
 
@@ -287,7 +287,7 @@ def test_invalid_llm_json_downgrades_to_drop() -> None:
         cache=LLMValidationCache(),
     )
 
-    assert not validation.should_keep
+    assert validation.should_keep and validation.pending_review
     assert "JSON" in validation.reason
 
 
@@ -377,7 +377,7 @@ def test_provider_env_config_overrides_model_and_endpoint() -> None:
     assert verifier.timeout == 3
 
 
-def test_invalid_llm_json_fields_downgrade_to_drop() -> None:
+def test_invalid_llm_json_fields_downgrade_to_pending() -> None:
     news = _news("美元 利率走势分化")
     result = classify_news_item(news, "美联储/利率", EVENT_RULES["美联储/利率"])
     invalid_payloads = [
@@ -397,7 +397,7 @@ def test_invalid_llm_json_fields_downgrade_to_drop() -> None:
             verifier=lambda item, category, payload=payload: payload,
             cache=LLMValidationCache(),
         )
-        assert not validation.should_keep
+        assert validation.should_keep and validation.pending_review
 
 
 def _fetch_external_with_mocked_title(
@@ -589,7 +589,7 @@ def test_low_confidence_high_risk_news_uses_llm() -> None:
     assert validation.should_keep
     assert verifier.calls == 1
     assert verifier.last_evidence is not None
-    assert verifier.last_evidence["shouldDropOnFailure"]
+    assert not verifier.last_evidence["shouldDropOnFailure"]
 
 
 def test_llm_cache_key_separates_provider_metadata() -> None:
@@ -1042,12 +1042,12 @@ if __name__ == "__main__":
     test_low_confidence_news_uses_llm()
     test_high_impact_news_uses_llm_cache()
     test_invalid_cache_item_is_ignored()
-    test_invalid_llm_json_downgrades_to_drop()
+    test_invalid_llm_json_downgrades_to_pending()
     test_disabled_provider_reports_notice_and_skips_llm()
     test_missing_api_key_disables_provider_without_crash()
     test_missing_endpoint_or_model_disables_provider_without_crash()
     test_provider_env_config_overrides_model_and_endpoint()
-    test_invalid_llm_json_fields_downgrade_to_drop()
+    test_invalid_llm_json_fields_downgrade_to_pending()
     test_doubao_verifier_can_reject_low_confidence_candidate()
     test_deepseek_verifier_can_reject_low_confidence_candidate()
     test_doubao_responses_endpoint_uses_input_payload_and_output_text()

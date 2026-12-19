@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -14,7 +15,7 @@ LOW_CONFIDENCE_THRESHOLD = 0.75
 NEAR_MIN_SCORE_THRESHOLD = 1.25
 HIGH_IMPACT_CATEGORIES = {"美联储/利率"}
 HIGH_RISK_CATEGORIES = {"苹果产业链", "Vision Pro", "美联储/利率", "美联储利率"}
-GENERIC_RISK_KEYWORDS = {"美元", "利率", "Apple", "Pro", "Vision"}
+GENERIC_RISK_KEYWORDS = {"关税", "美元", "利率", "Apple", "Pro", "Vision"}
 FED_CO_KEYWORDS = ["美联储", "FOMC", "利率", "降息", "加息", "鲍威尔"]
 NEVER_MATCH_KEYWORD = "__never_match_keyword__"
 
@@ -41,6 +42,7 @@ class LLMValidationResult:
     category: str
     confidence: float
     reason: str
+    pending_review: bool = False
 
 
 @runtime_checkable
@@ -227,6 +229,7 @@ def classify_news_item(
     ]
     matched_keywords: list[str] = []
     total_score = 0.0
+    matched_threshold = 0.0
 
     for rule in normalized_rules:
         text = _field_text(news, rule["fields"])
@@ -250,12 +253,20 @@ def classify_news_item(
 
         if rule_score >= rule["minScore"]:
             total_score += rule_score
+            matched_threshold = max(matched_threshold, rule["minScore"])
             matched_keywords.extend(rule_keywords)
 
     if total_score <= 0:
         return ClassificationResult(False, category, 0.0, 0.0)
 
-    confidence = min(1.0, total_score / 2.0)
+    risky = category in HIGH_RISK_CATEGORIES or any(
+        word in GENERIC_RISK_KEYWORDS or (word.isascii() and len(word) <= 4)
+        for word in matched_keywords
+    )
+    # 规则支持度，不代表统计概率。
+    # 风险词需要更多支持，普通词达到配置门槛即可。
+    target = max(matched_threshold, 2.0 if risky else 1.0)
+    confidence = min(1.0, total_score / target)
     return ClassificationResult(
         matched=True,
         category=category,
@@ -281,7 +292,9 @@ def should_validate_with_llm(
         category in HIGH_RISK_CATEGORIES and result.confidence < LOW_CONFIDENCE_THRESHOLD
     )
     high_impact_generic_risk = category in high_impact_categories and generic_risk
-    near_min_score = result.score <= NEAR_MIN_SCORE_THRESHOLD
+    near_min_score = (
+        result.score <= NEAR_MIN_SCORE_THRESHOLD and result.confidence < LOW_CONFIDENCE_THRESHOLD
+    )
     return high_risk_low_confidence or high_impact_generic_risk or near_min_score
 
 
@@ -301,8 +314,7 @@ def build_llm_evidence(
         "matchedKeywords": matched_keywords,
         "genericRiskKeywords": generic_risk_keywords,
         "reason": result.reason,
-        "shouldDropOnFailure": result.confidence < LOW_CONFIDENCE_THRESHOLD
-        or result.score <= NEAR_MIN_SCORE_THRESHOLD,
+        "shouldDropOnFailure": False,
     }
 
 
@@ -408,12 +420,13 @@ def validate_classification_with_llm(
     try:
         validation = parse_llm_validation(_run_llm_verifier(verifier, news, category, evidence))
     except Exception as exc:
-        should_keep = not bool(evidence.get("shouldDropOnFailure"))
-        validation = LLMValidationResult(
-            should_keep,
-            category,
-            result.confidence if should_keep else 0.0,
-            f"LLM 校验 JSON 解析失败或调用失败（{type(exc).__name__}）",
+        logging.getLogger(__name__).warning(
+            "LLM 复核失败，保留规则命中项待复核（%s）", type(exc).__name__
+        )
+        return LLMValidationResult(
+            True, category, result.confidence,
+            f"LLM 校验 JSON 解析失败或调用失败（{type(exc).__name__}），待复核",
+            pending_review=True,
         )
 
     if cache is not None:

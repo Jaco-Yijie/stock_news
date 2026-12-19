@@ -108,6 +108,7 @@ class ChatCompletionsLLMVerifier:
         # 负的等待时间会让 time.sleep 抛 ValueError，把真正的网络错误盖掉。
         self.backoff_seconds = max(0.0, config.backoff_seconds)
         self._api_key = config.api_key
+        self.account_overdue = False
         self._post = post or requests.post
         self._sleep = sleep or time.sleep
 
@@ -220,6 +221,8 @@ class ChatCompletionsLLMVerifier:
         成功与失败都记一条：失败调用同样消耗了端到端延迟，漏记会让延迟
         与重试率失真。
         """
+        if self.account_overdue:
+            raise RuntimeError("豆包账户欠费，本次运行已停止请求")
         request_timeout = self.timeout if timeout is None else timeout
         last_attempt = self.max_attempts
         started = time.monotonic()
@@ -249,6 +252,14 @@ class ChatCompletionsLLMVerifier:
                     self._sleep(self._backoff_delay(attempt))
                     continue
 
+                if self.provider == "doubao" and status == 403:
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = None
+                    error = body.get("error") if isinstance(body, dict) else None
+                    if isinstance(error, dict) and error.get("code") == "AccountOverdueError":
+                        self.account_overdue = True
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict):

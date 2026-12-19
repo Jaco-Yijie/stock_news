@@ -1,6 +1,7 @@
 """抓取编排逻辑：被 Streamlit 页面和后台定时任务共用，不依赖 Streamlit。"""
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,7 +23,7 @@ from time_utils import UTC8, now_utc8_naive, utc_now_iso
 
 
 # 板块/事件类别层面的抓取并发数；每个板块内部的关键词还有一层并发，
-# 两层相乘就是对上游接口的最大并发请求数，不宜设得过大。
+# 实际源请求还受 fetcher 的进程级并发限制。
 MAX_GROUP_FETCH_WORKERS = 3
 
 
@@ -35,12 +36,14 @@ class RefreshOutcome:
     fetch_failed: bool = False
     read_error: str | None = None
     base_cache: pd.DataFrame | None = None
+    counts: dict[str, int] = field(default_factory=dict)
 
 
 def fetch_selected_sector_cache(
     selected_sectors: list[str],
     sectors_config: dict[str, Any],
     llm_verifier: LLMVerifier | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
     fetched_frames: list[pd.DataFrame] = []
     warnings_by_sector: dict[str, list[str]] = {}
@@ -64,10 +67,14 @@ def fetch_selected_sector_cache(
             try:
                 result = future.result()
             except Exception as exc:
+                if failures is not None:
+                    failures.append(sector)
                 warnings_by_sector[sector] = [f"{sector} 抓取失败：{exc}"]
                 continue
 
             if result.error:
+                if failures is not None:
+                    failures.append(sector)
                 sector_warnings.append(result.error)
             if result.warnings:
                 sector_warnings.extend(result.warnings)
@@ -86,6 +93,7 @@ def fetch_external_event_cache(
     external_events: dict[str, list[Any]],
     event_to_sectors: dict[str, list[str]],
     llm_verifier: LLMVerifier | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
     fetched_frames: list[pd.DataFrame] = []
     warnings_by_event: dict[str, list[str]] = {}
@@ -110,10 +118,14 @@ def fetch_external_event_cache(
             try:
                 result = future.result()
             except Exception as exc:
+                if failures is not None:
+                    failures.append(event_category)
                 warnings_by_event[event_category] = [f"{event_category} 抓取失败：{exc}"]
                 continue
 
             if result.error:
+                if failures is not None:
+                    failures.append(event_category)
                 event_warnings.append(result.error)
             if result.warnings:
                 event_warnings.extend(result.warnings)
@@ -139,6 +151,7 @@ def fetch_refresh_cache(
     external_events: dict[str, list[Any]],
     event_to_sectors: dict[str, list[str]],
     llm_verifier: LLMVerifier | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[str]], dict[str, list[str]]]:
     fetched_frames: list[pd.DataFrame] = []
     sector_warnings: dict[str, list[str]] = {}
@@ -147,7 +160,7 @@ def fetch_refresh_cache(
         sector_cache, sector_warnings = fetch_selected_sector_cache(
             selected_sectors,
             sectors_config,
-            llm_verifier=llm_verifier,
+            llm_verifier=llm_verifier, failures=failures,
         )
         if not sector_cache.empty:
             fetched_frames.append(sector_cache)
@@ -155,12 +168,29 @@ def fetch_refresh_cache(
     external_cache, external_warnings = fetch_external_event_cache(
         external_events,
         event_to_sectors,
-        llm_verifier=llm_verifier,
+        llm_verifier=llm_verifier, failures=failures,
     )
     if not external_cache.empty:
         fetched_frames.append(external_cache)
 
     return combine_cache_frames(fetched_frames), sector_warnings, external_warnings
+
+
+def index_saved_cache(cache: pd.DataFrame) -> str | None:
+    """仅在主缓存保存成功后调用，已建库或显式配置嵌入器时增量更新。"""
+    try:
+        from rag.embed import get_embedder
+        from rag.index import index_cache_frame
+        from rag.store import RAG_INDEX_PATH, RagStore
+
+        if cache.empty or (not RAG_INDEX_PATH.exists() and not os.getenv("RAG_EMBEDDER")):
+            return None
+        with RagStore(RAG_INDEX_PATH) as store:
+            index_cache_frame(cache, store, get_embedder())
+    except Exception as exc:
+        return (f"新闻已保存，RAG 索引更新失败（{type(exc).__name__}）。"
+                "请检查模型和目录权限，修复后重新刷新或按 README 从缓存建库。")
+    return None
 
 
 def _index_cache_for_rag(
@@ -211,15 +241,23 @@ def run_incremental_refresh(
             cache=existing_result.data, read_error="旧缓存重过滤失败",
             event_warnings={"缓存重过滤": list(cache_refilter_warnings)},
         )
+    failures: list[str] = []
     fetched_cache, warnings_by_sector, warnings_by_event = fetch_refresh_cache(
         selected_sectors,
         sectors_config,
         external_events,
         event_to_sectors,
         llm_verifier=llm_verifier,
+        failures=failures,
     )
+    if failures and len(failures) == len(selected_sectors) + len(external_events):
+        return RefreshOutcome(
+            cache=existing_result.data, fetch_failed=True,
+            sector_warnings=warnings_by_sector, event_warnings=warnings_by_event,
+        )
     incremental_cache = filter_incremental_news(existing_cache, fetched_cache)
     merged_cache, _ = merge_cache(existing_cache, incremental_cache)
+    before_refilter = len(merged_cache)
     merged_cache, merge_refilter_warnings = refilter_external_event_cache(
         merged_cache,
         external_events,
@@ -241,6 +279,13 @@ def run_incremental_refresh(
     return RefreshOutcome(
         cache=merged_cache,
         added_count=added_count,
+        counts={
+            "previous": len(existing_result.data), "after_refilter": len(existing_cache),
+            "fetched": len(fetched_cache), "new": len(incremental_cache),
+            "seen": len(fetched_cache) - len(incremental_cache),
+            "merged": before_refilter, "final": len(merged_cache),
+            "failed_groups": len(failures),
+        },
         sector_warnings=warnings_by_sector,
         event_warnings=warnings_by_event,
         base_cache=existing_result.data,
@@ -274,6 +319,7 @@ def run_full_refresh(
         )
 
     rebuilt_cache = deduplicate_cache(fetched_cache)
+    deduped_count = len(rebuilt_cache)
     rebuilt_cache, cache_refilter_warnings = refilter_external_event_cache(
         rebuilt_cache,
         external_events,
@@ -308,6 +354,9 @@ def run_full_refresh(
         sector_warnings=warnings_by_sector,
         event_warnings=warnings_by_event,
         base_cache=existing.data,
+        counts={"fetched": len(fetched_cache), "deduped": deduped_count,
+                "previous": len(existing.data), "rebuilt": len(rebuilt_cache),
+                "retained": len(retained), "final": len(combined)},
     )
 
 

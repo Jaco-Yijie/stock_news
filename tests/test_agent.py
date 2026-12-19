@@ -309,6 +309,7 @@ def test_pipeline_rules_bypasses_llm_entirely(mock_tools):
     assert llm.calls == []
     assert report.sectors[0].agent_fallback
     assert report.trace[0]["pipeline"] == "rules"
+    assert not report.digests and not report.sectors[0].error
     assert len(report.sectors[0].kept) == 1
 
 
@@ -560,6 +561,8 @@ def test_same_event_is_deduped_for_digest_not_classification(mock_tools, decisio
     assert [item["id"] for item in trace["agent_selected"]] == ["n0", "n1"]
     assert trace["rescued"] == ["n1"]
     assert trace["dedupe_removed"] == ([] if decisions_only else ["n0"])
+    assert trace["truncated"] == 0
+    assert trace["dispositions"][0]["stage"] == ("selected" if decisions_only else "duplicate")
     assert [item["id"] for item in trace["kept_items"]] == (["n0", "n1"] if decisions_only else ["n1"])
     assert bool(report.digests) != decisions_only
 
@@ -885,3 +888,34 @@ def test_no_rag_rejects_search_news_action(monkeypatch):
         "半导体芯片", CANDIDATES, llm, allowed_tools=graph.EXECUTOR_ALLOWED_TOOLS_NO_RAG
     )
     assert decision.tool_calls == [] and decision.kept_ids == ["n0"]
+
+
+def test_planner_array_and_classification_before_truncation(mock_tools):
+    candidates = [{"标题": f"芯片{i}"} for i in range(12)]
+    llm = FakeLLM([
+        '{"focus": ["芯片", "算力"], "tool_strategy": "复核"}',
+        '{"action": "final", "kept_ids": ["n0","n1","n2","n3","n4","n5","n6","n7","n8","n9","n10"], "reason":"相关"}',
+        '{"remove_ids": [], "reason": "通过"}',
+    ])
+    report = run_agent(["半导体芯片"], "2026-11-16", llm, push=True,
+                       candidates_by_sector={"半导体芯片": candidates})
+    record = report.trace[0]
+    assert record["plan"]["focus"] == "芯片；算力"
+    assert record["classified"] == 11 and record["truncated"] == 1
+    assert record["kept"] == 10 and record["delivery"] == "sent"
+    assert len(record["dispositions"]) == 12
+    assert record["dispositions"][-1]["stage"] == "agent_rejected"
+
+
+def test_blank_digest_is_never_pushed(mock_tools, monkeypatch):
+    dispatch = graph.call_tool
+
+    def blank(name, args):
+        if name == "compose_digest":
+            return {"digest": "  ", "error": None}
+        return dispatch(name, args)
+
+    monkeypatch.setattr(graph, "call_tool", blank)
+    report = run_agent(["人工智能"], "2026-11-16", None, push=True)
+    assert not report.digests and not report.pushed and "push" not in mock_tools
+    assert not report.trace[0]["digest_ready"]

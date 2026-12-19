@@ -437,3 +437,19 @@ def test_recorder_tolerates_missing_usage() -> None:
     record = recorder.records[0]
     assert record.prompt_tokens == 0 and record.completion_tokens == 0
     assert record.ok is True
+
+
+@pytest.mark.parametrize("code", ["AccountOverdueError", "PermissionDenied"])
+def test_doubao_blocks_followup_requests_only_for_overdue_accounts(code):
+    verifier, calls, _ = _verifier(
+        [FakeResponse({"error": {"code": code}}, status_code=403)], provider="doubao"
+    )
+    with pytest.raises(requests.HTTPError):
+        verifier.complete("系统", "用户")
+    if code == "AccountOverdueError":
+        with pytest.raises(RuntimeError, match="欠费"):
+            verifier.complete("系统", "用户")
+        assert len(calls) == 1
+    else:
+        assert verifier.complete("系统", "用户") == "ok"
+        assert len(calls) == 2

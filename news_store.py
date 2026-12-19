@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -10,6 +12,8 @@ import pandas as pd
 from classifier import LLMValidationCache, LLMVerifier
 from fetcher import (
     _normalize_link_for_dedupe,
+    filter_log,
+    news_fingerprint,
     deduplicate_news,
     filter_external_event_news,
     high_risk_sector_rules,
@@ -454,6 +458,10 @@ def filter_incremental_news(
             keep_mask.append(key not in existing_keys)
         else:
             keep_mask.append(key[3] not in existing_links)
+    if filter_log.isEnabledFor(logging.INFO):
+        for item in fetched.loc[[not keep for keep in keep_mask]].to_dict("records"):
+            filter_log.info("%s already_seen %s", news_fingerprint(item),
+                            item["sector"] or item["event_category"])
     return fetched.loc[keep_mask]
 
 

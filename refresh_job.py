@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 
 from config_store import (
+    unknown_event_sectors,
     ConfigUnavailableError,
     try_load_events_config,
     try_load_sectors_config,
@@ -21,7 +23,7 @@ from config_store import (
 from llm_provider import load_llm_verifier_from_env
 from news_store import cache_backend_name, save_cache
 from notify import push_daily_report, push_important_news
-from refresh import prune_old_cache, run_full_refresh, run_incremental_refresh
+from refresh import index_saved_cache, prune_old_cache, run_full_refresh, run_incremental_refresh
 
 
 def _print_warnings(label: str, warnings_by_key: dict[str, list[str]]) -> None:
@@ -56,7 +58,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="刷新完成后推送每日早报（最近 24 小时要闻 Top 榜）",
     )
+    parser.add_argument("--trace-filters", action="store_true", help="输出本地过滤原因和新闻指纹")
     args = parser.parse_args(argv)
+    if args.trace_filters:
+        logger = logging.getLogger("stock_news.filters")
+        logger.setLevel(logging.INFO)
+        if not logger.handlers:
+            logger.addHandler(logging.StreamHandler())
     backend = cache_backend_name()
     if args.require_supabase and backend != "Supabase":
         print("[error] 缺少 Supabase 持久化配置，未运行刷新。")
@@ -77,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
     if llm_notice:
         print(f"[info] {llm_notice}")
 
+    for event, names in unknown_event_sectors(sectors_config, events_config["event_to_sectors"]).items():
+        print(f"[warning] 事件「{event}」指向未配置板块：{names}")
     selected_sectors = list(sectors_config)
     print(
         f"[info] 缓存后端：{backend}，模式：{args.mode}，"
@@ -102,28 +112,35 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if outcome.fetch_failed:
-        print("[error] 全量抓取未获取到有效数据，保留现有缓存，本次不写入。")
+        print("[error] 抓取失败或全量结果为空，保留现有缓存，本次不写入。")
         return 1
 
+    print(f"[info] 刷新计数：{outcome.counts}")
     final_cache = prune_old_cache(outcome.cache, args.retention_days)
     pruned_count = len(outcome.cache) - len(final_cache)
     save_cache(final_cache, base_cache=outcome.base_cache)
+    if warning := index_saved_cache(final_cache):
+        print(f"[warning] {warning}")
     print(
         f"[info] 完成：新增 {outcome.added_count} 条，"
         f"清理过期 {pruned_count} 条，缓存共 {len(final_cache)} 条。"
     )
 
+    failed = False
     if not args.no_notify:
         try:
-            push_important_news(final_cache)
+            failed = push_important_news(final_cache) is False
         except Exception as exc:
-            print(f"[warning] 重要新闻推送异常：{exc}")
+            failed = True
+            print(f"[warning] 重要新闻推送异常：{type(exc).__name__}")
     if args.daily_report:
         try:
-            push_daily_report(final_cache, llm_verifier=llm_verifier)
+            if push_daily_report(final_cache, llm_verifier=llm_verifier) is False:
+                failed = True
         except Exception as exc:
-            print(f"[warning] 每日早报推送异常：{exc}")
-    return 0
+            failed = True
+            print(f"[warning] 每日早报推送异常：{type(exc).__name__}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

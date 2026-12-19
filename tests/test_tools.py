@@ -46,7 +46,7 @@ def test_fetch_unknown_sector_returns_error():
 def test_fetch_sector_news_success(monkeypatch):
     monkeypatch.setattr(
         fetch.fetcher, "fetch_sector_news",
-        lambda sector, timeout: fetch.fetcher.SectorResult(data=_news_df(SAMPLE_ROWS)),
+        lambda sector, keywords, timeout: fetch.fetcher.SectorResult(data=_news_df(SAMPLE_ROWS)),
     )
     out = fetch.fetch_sector_news(FetchSectorNewsInput(sector="人工智能"))
     assert out["count"] == 2 and out["error"] is None

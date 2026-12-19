@@ -56,3 +56,14 @@ def test_bge_embedder_missing_dependency_raises_clear_error(monkeypatch: pytest.
     embedder = em.BGE_M3Embedder()
     with pytest.raises(em.EmbedderUnavailableError, match="sentence-transformers"):
         embedder.embed_texts(["测试"])
+
+
+def test_local_bge_path_preserves_model_identity(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    module = SimpleNamespace(SentenceTransformer=lambda path, **kw: (path, kw))
+    monkeypatch.setattr(em, "_import_sentence_transformers", lambda: module)
+    monkeypatch.setenv("RAG_BGE_M3_PATH", str(tmp_path))
+    embedder = em.BGE_M3Embedder()
+    assert embedder._load() == (str(tmp_path), {"local_files_only": True})
+    assert embedder.model_name == em.DEFAULT_MODEL_NAME

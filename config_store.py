@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -207,6 +210,43 @@ def load_sectors_config() -> dict[str, list[str] | dict[str, Any]]:
     # Supabase 已配置但还没有该配置时，把本地/默认配置迁移上去
     _migrate_remote_config(SECTORS_CONFIG_KEY, _normalize_sectors_payload(sectors))
     return sectors
+
+
+_sector_snapshot: ContextVar[dict | None] = ContextVar("sector_snapshot", default=None)
+
+
+@contextmanager
+def sector_snapshot():
+    """一次任务复用同一份配置，独立调用工具时仍可看到最新配置。"""
+    if _sector_snapshot.get() is not None:
+        yield
+        return
+    token = _sector_snapshot.set({})
+    try:
+        yield
+    finally:
+        _sector_snapshot.reset(token)
+
+
+def active_sectors(*, local_only: bool = False) -> dict[str, Any]:
+    snapshot = _sector_snapshot.get()
+    if snapshot is not None and "sectors" in snapshot:
+        return snapshot["sectors"]
+    if local_only:
+        sectors = (_load_local_sectors_config() if SECTORS_CONFIG_PATH.exists()
+                   else default_sectors_config())
+    else:
+        sectors = load_sectors_config()
+    if snapshot is not None:
+        snapshot["sectors"] = sectors
+    return sectors
+
+
+def unknown_event_sectors(
+    sectors: dict[str, Any], mapping: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    return {event: sorted(missing) for event, names in mapping.items()
+            if (missing := set(names) - set(sectors))}
 
 
 def try_load_sectors_config(

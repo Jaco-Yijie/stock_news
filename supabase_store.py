@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import threading
@@ -75,7 +76,11 @@ def load_supabase_credentials() -> tuple[str, str] | None:
 
 
 def news_row_id(row: dict[str, Any]) -> str:
-    payload = "|".join(str(row.get(column, "")) for column in ID_KEY_COLUMNS)
+    fields = [str(row.get(column, "")) for column in ID_KEY_COLUMNS]
+    # 无分隔符的历史行保持原 ID；新版编码不含竖线，与旧格式的取值空间分离。
+    payload = "|".join(fields)
+    if any("|" in value for value in fields):
+        payload = json.dumps(fields, ensure_ascii=False).replace("|", r"\u007c")
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -212,9 +217,18 @@ class SupabaseNewsStore(_SupabaseTable):
             payload = list(deduped_rows.values())
         else:
             previous_by_id = {news_row_id(row): row for row in previous_rows}
+            # 基础快照不含数据库 id；含竖线的行可能仍存于旧键，先确保新键已写入。
+            legacy_ids = set()
+            for row_id, row in previous_by_id.items():
+                old_payload = "|".join(str(row.get(col, "")) for col in ID_KEY_COLUMNS)
+                old_id = hashlib.sha256(old_payload.encode("utf-8")).hexdigest()
+                if old_id != row_id:
+                    legacy_ids.add(old_id)
+            existing_ids = set(previous_by_id) | legacy_ids
             payload = [
                 row for row_id, row in deduped_rows.items()
-                if row != {**previous_by_id.get(row_id, {}), "id": row_id}
+                if any("|" in str(row.get(col, "")) for col in ID_KEY_COLUMNS)
+                or row != {**previous_by_id.get(row_id, {}), "id": row_id}
             ]
         # 先写入新数据再删除过期行，中途失败时不会丢掉整个缓存
         for start in range(0, len(payload), UPSERT_CHUNK_SIZE):
@@ -227,7 +241,8 @@ class SupabaseNewsStore(_SupabaseTable):
                 },
             )
 
-        existing_ids = self.fetch_ids() if previous_rows is None else set(previous_by_id)
+        if previous_rows is None:
+            existing_ids = self.fetch_ids()
         stale_ids = sorted(existing_ids - deduped_rows.keys())
         for start in range(0, len(stale_ids), DELETE_CHUNK_SIZE):
             chunk = stale_ids[start : start + DELETE_CHUNK_SIZE]

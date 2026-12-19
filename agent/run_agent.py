@@ -11,19 +11,20 @@ import json
 import sys
 
 from agent.eval import load_candidates
-from agent.graph import PIPELINES, run_agent
+from agent.graph import PIPELINES, PIPELINE_RULES, run_agent
 from agent.bad_case import BAD_CASES_PATH
 from feedback_store import FEEDBACK_CASES
 from llm_provider import load_llm_verifier_from_env
-from sectors import SECTORS
+from config_store import active_sectors, sector_snapshot
 from time_utils import now_utc8_naive
 from tools.digest import set_llm_verifier
 
 
+@sector_snapshot()
 def main() -> int:
     parser = argparse.ArgumentParser(description="Agent 驱动的板块新闻日报")
     parser.add_argument("--sectors", nargs="+", default=None,
-                        help="板块名列表，默认取 SECTORS 前 3 个（试运行）")
+                        help="板块名列表，默认取当前配置排序后前 3 个（试运行）")
     parser.add_argument("--all", action="store_true", help="跑全部板块（并行对比用）")
     parser.add_argument("--date", default=now_utc8_naive().date().isoformat())
     parser.add_argument("--push", action="store_true", help="推送到 Telegram")
@@ -50,16 +51,17 @@ def main() -> int:
 
     snapshot = load_candidates(args.replay) if args.replay else None
 
+    available = active_sectors(local_only=snapshot is not None)
     if args.sectors:
         sectors = args.sectors
     elif snapshot is not None:
         sectors = sorted(snapshot)
     else:
-        sectors = sorted(SECTORS) if args.all else sorted(SECTORS)[:3]
+        sectors = sorted(available) if args.all else sorted(available)[:3]
 
-    invalid = [s for s in sectors if s not in SECTORS]
+    invalid = [s for s in sectors if s not in available]
     if invalid:
-        print(f"未知板块：{invalid}，可选见 sectors.SECTORS", file=sys.stderr)
+        print(f"未知板块：{invalid}，请检查当前板块配置", file=sys.stderr)
         return 2
 
     if snapshot is not None:
@@ -76,15 +78,16 @@ def main() -> int:
               f"{sum(len(v) for v in snapshot.values())} 条候选", file=sys.stderr)
 
     llm = None
-    if args.pipeline != "rules" or not args.decisions_only:
+    if args.pipeline != PIPELINE_RULES:
         llm, reason = load_llm_verifier_from_env()
         if llm is None:
             if args.decisions_only:
                 print(f"[error] {reason}；评测不允许规则兜底。", file=sys.stderr)
                 return 2
             print(f"[warn] {reason} 将走规则兜底。", file=sys.stderr)
-        elif not args.decisions_only:
-            set_llm_verifier(llm)
+    elif args.push and not args.dry_run:
+        parser.error("纯规则评测不生成日报，不能与 --push 同用")
+    set_llm_verifier(llm)
 
     report = run_agent(
         sectors, date=args.date, llm=llm, push=args.push and not args.dry_run,
@@ -100,6 +103,13 @@ def main() -> int:
     print(json.dumps(report.summary(), ensure_ascii=False, indent=2))
     for sector, text in report.digests.items():
         print(f"\n===== {sector} =====\n{text}")
+    if getattr(llm, "account_overdue", False):
+        print("[error] 豆包账户欠费，已停止后续模型请求。恢复后请重新运行。", file=sys.stderr)
+        return 1
+    if not report.sectors or all(s.error for s in report.sectors):
+        return 1
+    if args.push and not args.dry_run and report.digests and not report.pushed:
+        return 1
     return 0
 
 

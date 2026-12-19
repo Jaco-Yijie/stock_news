@@ -15,7 +15,7 @@ class FetchSectorNewsInput(BaseModel):
     """抓取指定板块的最新新闻。"""
 
     sector: str = Field(
-        description="板块名称，必须是 sectors.SECTORS 中的 key，如「半导体芯片」「人工智能」"
+        description="板块名称，必须是 当前板块配置 中的 key，如「半导体芯片」「人工智能」"
     )
     timeout: int = Field(
         default=20,
@@ -40,7 +40,7 @@ class ClassifyNewsInput(BaseModel):
 
     title: str = Field(description="新闻标题")
     content: str = Field(default="", description="新闻正文或摘要，可为空")
-    sector: str = Field(description="目标板块名称，同 sectors.SECTORS 的 key")
+    sector: str = Field(description="目标板块名称，同 当前板块配置 的 key")
     use_llm: bool = Field(
         default=True,
         description="命中低置信度/高风险规则时是否调用 LLM 复核；批量粗筛时可关闭以省成本",

@@ -2,6 +2,8 @@
 __pycache__/
 .DS_Store
 data/news_cache.csv
+data/.push_history.lock
+data/push_history.json
 data/bad_cases.jsonl
 data/telegram_feedback.sqlite3*
 data/telegram_feedback_cases.jsonl
@@ -15,3 +17,5 @@ compare_report.json
 data/rag_index.sqlite3
 .hf_cache/
 .phase4_*_trace.jsonl
+
+.rag-runs/

@@ -127,3 +127,76 @@ def test_index_cli_builds_from_jsonl_and_is_idempotent(tmp_path, monkeypatch, ca
     assert rag_index.main(["--jsonl", str(snapshot), "--db", str(db)]) == 0
     second = json.loads(capsys.readouterr().out)
     assert second["added"] == 0 and second["skipped"] == 2
+
+
+def test_index_saved_cache(tmp_path, monkeypatch):
+    from rag import store as storage
+
+    path = tmp_path / "ui.sqlite3"
+    monkeypatch.setattr(storage, "RAG_INDEX_PATH", path)
+    monkeypatch.delenv("RAG_EMBEDDER", raising=False)
+    frame = _sector_news("芯片", "新品", "a")
+    assert refresh.index_saved_cache(frame) is None and not path.exists()
+    emb = CountingEmbedder()
+    monkeypatch.setattr(em, "get_embedder", lambda: emb)
+    monkeypatch.setenv("RAG_EMBEDDER", "fake")
+    assert refresh.index_saved_cache(frame) is None
+    monkeypatch.delenv("RAG_EMBEDDER")
+    with RagStore(path) as store:
+        version = store.cache_version()
+        assert store.count_news() == 1
+        assert refresh.index_saved_cache(frame) is None and emb.calls == 1
+        assert refresh.index_saved_cache(_sector_news("芯片", "更新", "a")) is None
+        assert store.cache_version() != version and emb.calls == 2
+    monkeypatch.setattr(storage, "RAG_INDEX_PATH", tmp_path)
+    assert "更新失败" in refresh.index_saved_cache(frame)
+
+
+def test_refresh_controls_save_before_index(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import main
+
+    calls = []
+    outcome = refresh.RefreshOutcome(_sector_news("芯片", "新品", "a"), added_count=1)
+    for name in ("run_incremental_refresh", "run_full_refresh"):
+        monkeypatch.setattr(main, name, lambda *args, **kwargs: outcome)
+    monkeypatch.setattr(main, "save_cache", lambda *a, **kw: calls.append("saved"))
+
+    def index(frame):
+        calls.append("indexed")
+        return "索引暂不可用"
+
+    monkeypatch.setattr(main, "index_saved_cache", index)
+    app = AppTest.from_string("""
+import streamlit as st
+from main import render_data_refresh_controls
+st.session_state.cache_version = 0
+render_data_refresh_controls(["芯片"], {}, {}, {}, None, False)
+""").run()
+    for button in (0, 1):
+        calls.clear()
+        app.button[button].click().run()
+        assert not app.exception and app.success and calls == ["saved", "indexed"]
+        assert app.warning[0].value == "索引暂不可用"
+
+    def fail(*args, **kwargs):
+        raise OSError("写入失败")
+
+    monkeypatch.setattr(main, "save_cache", fail)
+    calls.clear()
+    app.button[0].click().run()
+    assert app.error and not app.success and not calls
+
+
+def test_citation_prompt_does_not_assume_news_is_from_today():
+    import json
+    from digest import build_citation_prompt, CITATION_SYSTEM_PROMPT
+
+    source = {"title": "拟增产20%", "snippet": "公司预计明年增产。",
+              "publish_time": "2026-12-14"}
+    payload = json.loads(build_citation_prompt("芯片", [{"title": "无编号消息"}], [source]))
+    assert "news" not in payload
+    assert "今天" not in payload["task"]
+    assert payload["sources"] == [{"n": 1, **source}]
+    assert "snippet 正文" in CITATION_SYSTEM_PROMPT
+    assert "预测" in CITATION_SYSTEM_PROMPT and "事件日期" in CITATION_SYSTEM_PROMPT

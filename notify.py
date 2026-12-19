@@ -11,6 +11,9 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+from contextlib import contextmanager
+from threading import Lock
 from html import escape
 from typing import Any
 
@@ -282,38 +285,103 @@ def load_push_history(path=PUSH_HISTORY_PATH) -> list[str]:
                     f"推送历史暂时读取失败（{type(exc).__name__}）"
                 ) from None
             value = None
-        try:
-            data = json.loads(value) if value else None
-        except ValueError:
-            data = None
-        if isinstance(data, list):
-            return [str(item) for item in data]
+        if value is not None:
+            return _parse_history(value)
     try:
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return [str(item) for item in data]
-    except Exception:
-        pass
-    return []
+        return _parse_history(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError) as exc:
+        raise PushHistoryUnavailable("本地推送历史读取失败") from exc
+
+
+def _parse_history(payload: str) -> list[str]:
+    try:
+        data = json.loads(payload)
+    except ValueError as exc:
+        raise PushHistoryUnavailable("推送历史 JSON 损坏") from exc
+    if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+        raise PushHistoryUnavailable("推送历史格式错误")
+    return data
 
 
 def save_push_history(history: list[str], path=PUSH_HISTORY_PATH) -> None:
-    trimmed = history[-PUSH_HISTORY_LIMIT:]
-    payload = json.dumps(trimmed, ensure_ascii=False)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(payload, encoding="utf-8")
-    except Exception:
-        pass
+    trimmed = list(dict.fromkeys(reversed(history)))[:PUSH_HISTORY_LIMIT]
+    payload = json.dumps(trimmed[::-1], ensure_ascii=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(payload.encode("utf-8"))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
     credentials = load_supabase_credentials()
     if credentials is not None:
         try:
-            SupabaseConfigStore(credentials[0], credentials[1]).set_value(
-                PUSH_HISTORY_KEY, payload
-            )
-        except Exception:
-            pass
+            SupabaseConfigStore(*credentials).set_value(PUSH_HISTORY_KEY, payload)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) != 404:
+                raise PushHistoryUnavailable("远端推送历史保存失败，本地已保存") from exc
+            print("[warning] 远端配置表不存在，仅本地保存推送历史。")
+
+
+_HISTORY_LOCK = Lock()
+
+
+@contextmanager
+def _history_transaction():
+    # 同机的计划任务和手工刷新共享读、发送、写入临界区。
+    with _HISTORY_LOCK:
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with (DATA_DIR / ".push_history.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def _deliver(notifiers, candidates, *, daily=False, overview="") -> bool:
+    with _history_transaction():
+        try:
+            history = load_push_history()
+        except PushHistoryUnavailable as exc:
+            print(f"[warning] {exc}，为避免重复推送本次跳过。")
+            return False
+        now = now_utc8_naive()
+        success = True
+        for notifier in notifiers:
+            prefix = notifier.name + ":"
+            if daily:
+                fresh = candidates
+                report_id = _link_hash("|".join(hashes_for(fresh)))
+                daily_key = f"{prefix}daily:{now.date()}:{report_id}"
+                if daily_key in history:
+                    continue
+                title = f"板块早报 {now.strftime('%m-%d')}"
+            else:
+                # 旧版无前缀指纹对所有通道有效，避免升级时重复发送。
+                seen = [h.removeprefix(prefix) for h in history if ":" not in h or h.startswith(prefix)]
+                fresh = filter_unpushed(candidates, seen).head(MAX_PUSH_ITEMS)
+                if fresh.empty:
+                    continue
+                title = f"板块要闻 {len(fresh)} 条 · {now.strftime('%m-%d %H:%M')}"
+            errors = send_to_all([notifier], title, fresh, overview)
+            if errors:
+                success = False
+                print(f"[warning] {notifier.name} 推送失败，未记录该通道指纹。")
+                continue
+            history.extend(prefix + h for h in hashes_for(fresh))
+            if daily:
+                history.append(daily_key)
+            save_push_history(history)
+            print(f"[info] {notifier.name} 推送成功 {len(fresh)} 条。")
+        return success
 
 
 def select_push_worthy(display_df: pd.DataFrame) -> pd.DataFrame:
@@ -449,53 +517,36 @@ def _prepare_display(cache_df: pd.DataFrame) -> pd.DataFrame:
     return display_df
 
 
-def push_important_news(cache_df: pd.DataFrame) -> None:
+def push_important_news(cache_df: pd.DataFrame) -> bool:
     """抓取任务完成后调用：推送尚未推送过的重要新闻。"""
     notifiers = load_notifiers_from_env()
     if not notifiers:
         print("[info] 未配置推送通道，跳过重要新闻推送。")
-        return
+        return True
 
     display_df = _prepare_display(cache_df)
     candidates = select_push_worthy(display_df)
-    try:
-        history = load_push_history()
-    except PushHistoryUnavailable as exc:
-        print(f"[warning] {exc}，为避免重复推送本次跳过。")
-        return
-    fresh = filter_unpushed(candidates, history).head(MAX_PUSH_ITEMS)
-    if fresh.empty:
-        print("[info] 没有新的重要新闻需要推送。")
-        return
-
-    now = now_utc8_naive()
-    title = f"板块要闻 {len(fresh)} 条 · {now.strftime('%m-%d %H:%M')}"
-    errors = send_to_all(notifiers, title, fresh)
-    for error in errors:
-        print(f"[warning] 推送失败 {error}")
-    if len(errors) < len(notifiers):
-        save_push_history(history + hashes_for(fresh))
-        print(f"[info] 已推送重要新闻 {len(fresh)} 条。")
+    return _deliver(notifiers, candidates)
 
 
-def push_daily_report(cache_df: pd.DataFrame, llm_verifier: Any = None) -> None:
+def push_daily_report(cache_df: pd.DataFrame, llm_verifier: Any = None) -> bool:
     """每日早报：最近 24 小时按重要性排序的要闻 Top 榜（可选 LLM 总览）。"""
     notifiers = load_notifiers_from_env()
     if not notifiers:
         print("[info] 未配置推送通道，跳过每日早报。")
-        return
+        return True
 
     display_df = _prepare_display(cache_df)
     if display_df.empty:
         print("[info] 缓存为空，跳过每日早报。")
-        return
+        return True
 
     publish_times = parse_publish_times(display_df)
     cutoff = pd.Timestamp(now_utc8_naive()) - pd.Timedelta(hours=PUSH_WINDOW_HOURS)
     recent_df = display_df[publish_times.ge(cutoff).fillna(False)]
     if recent_df.empty:
         print("[info] 最近 24 小时没有新闻，跳过每日早报。")
-        return
+        return True
 
     sorted_df = sort_news_by_importance(recent_df.reset_index(drop=True))
     clusters = group_similar_news(sorted_df.head(DAILY_REPORT_ITEMS * 3))
@@ -522,17 +573,4 @@ def push_daily_report(cache_df: pd.DataFrame, llm_verifier: Any = None) -> None:
             print(f"[warning] 早报 LLM 总览生成失败（{type(exc).__name__}）")
             overview = ""
 
-    now = now_utc8_naive()
-    title = f"板块早报 {now.strftime('%m-%d')}"
-
-    errors = send_to_all(notifiers, title, top_df, overview)
-    for error in errors:
-        print(f"[warning] 早报推送失败 {error}")
-    if len(errors) < len(notifiers):
-        try:
-            history = load_push_history()
-        except PushHistoryUnavailable as exc:
-            print(f"[warning] {exc}，本次早报未记入推送历史。")
-        else:
-            save_push_history(history + hashes_for(top_df))
-        print(f"[info] 每日早报已推送（{len(top_df)} 条要闻）。")
+    return _deliver(notifiers, top_df, daily=True, overview=overview)

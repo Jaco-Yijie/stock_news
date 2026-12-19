@@ -186,3 +186,23 @@ def test_shared_news_card_escapes_text_and_only_links_safe_urls():
     html = render_news_item(row)
     assert 'href="https://example.com/story?a=1&amp;b=2"' in html
     assert 'rel="noopener noreferrer"' in html
+
+
+def test_failed_incremental_refresh_does_not_save(monkeypatch):
+    import refresh
+
+    monkeypatch.setattr(config_store, "_get_config_store", lambda: None)
+    monkeypatch.setattr(news_store, "get_supabase_store", lambda: None)
+    monkeypatch.setattr(llm_provider, "load_llm_verifier_from_env", lambda: (None, None))
+    monkeypatch.setattr(refresh, "run_incremental_refresh", lambda *a, **kw:
+                        refresh.RefreshOutcome(news_store.empty_cache_frame(), fetch_failed=True))
+    monkeypatch.setattr(news_store, "save_cache", lambda *a, **kw: pytest.fail("unexpected save"))
+    app = AppTest.from_file(BASE_DIR / "main.py")
+    app.secrets["DASHBOARD_ADMIN_PASSWORD"] = "synthetic-test-only"
+    app.run()
+    next(x for x in app.text_input if x.label == "管理员口令").set_value("synthetic-test-only")
+    next(x for x in app.button if x.label == "登录").click().run()
+    next(x for x in app.button if x.label == "增量刷新").click().run()
+    assert not app.exception
+    assert any("全部失败" in x.value for x in app.error)
+    assert not any("已成功更新" in x.value for x in app.success)

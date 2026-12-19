@@ -827,3 +827,14 @@ def test_retrieval_eval_with_fake_embedder_meets_gate():
     retriever = ev.build_retrieval_retriever(embedder_name="fake")
     result = ev.evaluate_retrieval(rows, retriever)
     assert result["aggregate"]["recall_at_k"] >= 0.7
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({}, 1), ({"decisions_only": True}, 0), ({"pipeline": "rules"}, 0), ({"kept": 0}, 0),
+])
+def test_partial_digest_coverage(extra, expected):
+    record = {"pipeline": "full", "kept": 2, "digest": " ", **extra}
+    result = ev.evaluate_citations([_cited_trace(), record])
+    checks = ev.gate_citation_metrics(result, min_precision=1.0)
+    assert any(c["status"] == "fail" for c in checks) == bool(expected)
+    assert result["missing_digests"] == expected

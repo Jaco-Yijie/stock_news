@@ -101,3 +101,17 @@ def test_compare_uses_pre_rank_snapshot_and_skips_legacy_trace(tmp_path):
     assert current.summary()["agent_only_items"] == [full[11]]
     assert not legacy.summary()["comparable"]
     assert "缺少同批候选快照" in render_markdown("2026-11-16", [legacy])
+
+
+def test_execution_gate_requires_model_calls_on_nonfallback_samples():
+    from agent.compare_report import execution_status
+
+    row = SectorCompare(sector="人工智能", candidates=1, llm_calls=0)
+    assert execution_status([row]) == "INVALID"
+    row.llm_calls = 1
+    row.agent_fallback = True
+    assert execution_status([row]) == "INVALID"
+    row.agent_fallback = False
+    assert execution_status([row]) == "PASS"
+    row.candidates = 0
+    assert execution_status([row]) == "INVALID"
